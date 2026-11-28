@@ -83,7 +83,6 @@ For a portable copy, download **BioGTK-win-x64.zip** from the same release, sele
 - Optionally install [PyTorch](https://learn.microsoft.com/en-us/windows/ai/windows-ml/tutorials/pytorch-installation) for running BioImage.io models.
 
 ## Linux Installation 
-- See [this video](https://www.youtube.com/watch?v=SzFWyXQnfDU) or follow the instructions below.
 - Download the latest tarball(tar.gz) from Releases as linux already includes GTK3 package.
 - Optionally install [LibVips](https://www.libvips.org/install.html) for increased performance and functions with whole-slide-images.
 - Optionally install [OpenSlide](http://openslide.org/) for better navigation of whole-slide-images. By running each line below as sudo.
