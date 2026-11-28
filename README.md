@@ -60,17 +60,14 @@ A .NET application & library for editing & annotating various microscopy image f
 - Save models into "StartupPath/Models" supports [BioImage.IO](https://bioimage.io/) models.
 - Supports ONNX (".onnx") and PyTorch models (".pt"). For PyTorch models include the ".yaml" metadata file with the same name as the model file in the models folder.
 
-## .NET Runtime Install
-The macOS DMG includes the .NET 10 runtime. For installations that use a system runtime, install .NET 10 from Microsoft's download page. [.NET 10 downloads](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)
-
 ## macOS Installation
 
 The DMG includes .NET 10, GTK 3, and the application's packaged runtime dependencies.
 1. Download the DMG for your Mac from the release assets. Choose `BioGTK-macos-arm64.dmg` for Apple Silicon (M-series) or `BioGTK-macos-x64.dmg` for Intel. [BioGTK releases](https://github.com/BiologyTools/BioGTK/releases)
 2. Open the DMG and drag **BioGTK.app** onto the **Applications** shortcut.
 3. Eject the DMG, then open **BioGTK** from your Applications folder.
-4. To allow the program to be run: Run the following in terminal '''xattr -dr com.apple.quarantine /Applications/BioGTK.app'''
-If MacOS blocks the first launch because the developer cannot be verified, open **System Settings > Privacy & Security**, select **Open Anyway** for BioGTK, and confirm **Open**. [Apple's first-launch instructions](https://support.apple.com/en-us/102445)
+4. If MacOS blocks the first launch because the developer cannot be verified, open **System Settings > Privacy & Security**, select **Open Anyway** for BioGTK, and confirm **Open**. [Apple's first-launch instructions](https://support.apple.com/en-us/102445)
+5. If MacOS still won't let the BioGTK to launch, then run this in terminal: '''xattr -dr com.apple.quarantine /Applications/BioGTK.app'''
 
 Scripts, functions, tools, plugins, and models are stored under `~/Library/Application Support/BioGTK`. For SAM2 and Micro-SAM2 segmentation, follow the model setup instructions. ONNX Runtime and TorchSharp model execution in the current macOS packages is available on Apple Silicon. [Segmentation model setup](BUILDING.md#setting-up-segmentation-models)
 DMGs built by GitHub Actions are also available in the **Artifacts** section of a successful **Build macOS DMG** run. [DMG workflow](https://github.com/BiologyTools/BioGTK/actions/workflows/build-macos-dmg.yml)
@@ -81,9 +78,6 @@ DMGs built by GitHub Actions are also available in the **Artifacts** section of 
 2. Run the installer, then open **BioGTK** from the Start menu. Setup installs GTK 3 and the .NET runtime for your Windows account.
 
 For a portable copy, download **BioGTK-win-x64.zip** from the same release, select **Extract All**, and open **Start BioGTK.cmd** in the extracted folder. Keep the folders together. The ZIP includes the same .NET and GTK runtimes as the installer.
-
-To remove BioGTK, open **Settings → Apps → Installed apps**, select **BioGTK**, and choose **Uninstall**.
-
 - Optionally install [OpenSlide](https://openslide.org/docs/windows/) for better navigation of whole-slide-images. Be sure to set the PATH variable correctly.
 - Optionally install [CUDA](https://developer.nvidia.com/cuda-downloads) for hardware accelerated stitching as well as tile cache in graphics card memory instead of RAM.
 - Optionally install [PyTorch](https://learn.microsoft.com/en-us/windows/ai/windows-ml/tutorials/pytorch-installation) for running BioImage.io models.
