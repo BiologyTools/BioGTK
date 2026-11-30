@@ -23,11 +23,12 @@
 	  
     <PlatformTarget>AnyCPU</PlatformTarget>
     <PackageReleaseNotes>
-- Adds a pixel classifier for image segmentation.
-- Adds macOS Finder Open With support and allows an optional external Fiji or ImageJ installation.
-- Updates BioLib to 4.4.0, Fiji.NET to 0.1.3, and IKVM11 to 8.15.5 for embedded ImageJ dialogs on Intel and Apple Silicon Macs.
-- Cleans up temporary files created by Fiji and OME-Zarr workflows.
-    </PackageReleaseNotes>
+		Restores stack and whole-slide image opening on macOS and updates the Java 11 runtime used by the Windows and Linux packages.
+		- Bundles OpenSlide on Apple Silicon and Intel Macs to fix the Reading tiles hang on JPEG-compressed files.
+		- Restores OME-TIFF stack opening and keeps native Bio-Formats pyramid levels available for viewing.
+		- Corrects the byte order of 16-bit TIFF stacks and opens TIFFs with no image description.
+		- Keeps embedded ImageJ dialogs available in both macOS installers.
+	</PackageReleaseNotes>
     <Authors>Erik Repo</Authors>
   </PropertyGroup>
 
