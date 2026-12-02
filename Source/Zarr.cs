@@ -35,7 +35,10 @@ namespace BioLib
     /// </summary>
     public static class Zarr
     {
+        private const int CompatibilityTileSize = 512;
+
         private static readonly object s_labelColorLock = new();
+        private static readonly object s_labelPublishLock = new();
         private static readonly Random s_labelColorRandom = new(unchecked((int)(DateTime.UtcNow.Ticks ^ Environment.TickCount)));
         private static readonly Dictionary<int, Color> s_generatedLabelColors = new();
 
@@ -106,9 +109,58 @@ namespace BioLib
         /// OME-Zarr v3 dataset at <paramref name="outputDir"/>.
         /// All pyramid resolution levels in <c>b.Resolutions</c> are written.
         /// </summary>
-        public static void SaveZarr(BioImage b, string outputDir) => SaveZarr(b, outputDir, null);
+        public static void SaveZarr(BioImage b, string outputDir) => SaveZarr(b, outputDir, includeV2: false);
 
-        internal static void SaveZarr(BioImage b, string outputDir, Action<double> reportProgress)
+        /// <summary>Publishes the Zarr export after writing all requested representations.</summary>
+        public static void SaveZarr(BioImage b, string outputDir, bool includeV2) =>
+            SaveZarr(b, outputDir, includeV2, CancellationToken.None);
+
+        /// <summary>Saves a Zarr export and discards staged data if cancellation is requested before publication.</summary>
+        public static void SaveZarr(BioImage b, string outputDir, bool includeV2, CancellationToken cancellationToken) =>
+            SaveZarr(b, outputDir, includeV2, null, null, cancellationToken);
+
+        internal static void SaveZarr(BioImage b, string outputDir, bool includeV2,
+            Action<double>? reportProgress, Action<string>? writeAnnotations, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ArgumentNullException.ThrowIfNull(b);
+            string destination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(outputDir));
+            if (Path.Exists(destination))
+                throw new IOException("An item already exists at the Zarr export path. Choose a new name.");
+
+            string parent = Path.GetDirectoryName(destination)!;
+            Directory.CreateDirectory(parent);
+            string staging = Path.Combine(parent, $".biogtk-zarr-{Guid.NewGuid():N}.ome.zarr");
+            Directory.CreateDirectory(staging);
+            try
+            {
+                Action<double>? v3Progress = includeV2 && reportProgress != null
+                    ? percent => reportProgress(percent / 2)
+                    : reportProgress;
+                WriteZarrV3(b, staging, v3Progress, cancellationToken);
+                if (includeV2)
+                {
+                    Action<double>? v2Progress = reportProgress == null ? null : percent => reportProgress(50 + percent / 2);
+                    WriteV2Compatibility(b, staging, v2Progress, cancellationToken);
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                writeAnnotations?.Invoke(staging);
+                cancellationToken.ThrowIfCancellationRequested();
+                Directory.Move(staging, destination);
+            }
+            finally
+            {
+                if (Directory.Exists(staging))
+                    Directory.Delete(staging, recursive: true);
+            }
+
+            string imageRef = $"BioLib.Images.GetImage({JsonSerializer.Serialize(b.ID)})";
+            string pathLiteral = JsonSerializer.Serialize(destination);
+            Recorder.Record($"BioLib.Zarr.SaveZarr({imageRef}, {pathLiteral}, {includeV2.ToString().ToLowerInvariant()});");
+        }
+
+        private static void WriteZarrV3(BioImage b, string outputDir, Action<double>? reportProgress,
+            CancellationToken cancellationToken)
         {
             // ------------------------------------------------------------------
             // 1. Resolve dimensions and data type from the BioImage
@@ -160,16 +212,7 @@ namespace BioLib
                     GetRootPhysicalSizeZ(b)));
             }
 
-            Action onTileWritten = null;
-            if (reportProgress != null)
-            {
-                long tilesPerStack = exportLevels.Sum(level =>
-                    ((level.Descriptor.SizeX + tileW - 1L) / tileW) *
-                    ((level.Descriptor.SizeY + tileH - 1L) / tileH));
-                long totalTiles = tilesPerStack * b.SizeT * b.SizeZ * exportChannelCount;
-                long writtenTiles = 0;
-                onTileWritten = () => reportProgress(++writtenTiles * 100.0 / totalTiles);
-            }
+            var onTileWritten = TileProgress(b, exportLevels, exportChannelCount, tileW, tileH, reportProgress);
 
             // ------------------------------------------------------------------
             // 3. Build the base descriptor (T/C/Z/dtype — shared by all levels)
@@ -193,7 +236,7 @@ namespace BioLib
             //    all levels at once)
             // ------------------------------------------------------------------
 
-            var writer = OmeZarrWriter.CreateAsync(outputDir, baseDescriptor, levelDescriptors).Result;
+            var writer = OmeZarrWriter.CreateAsync(outputDir, baseDescriptor, levelDescriptors, cancellationToken).GetAwaiter().GetResult();
 
             try
             {
@@ -224,7 +267,7 @@ namespace BioLib
                                         srcChannelCount: sourceChannelCount,
                                         isBGRA: sourceIsBGRA,
                                         logicalC: 0,
-                                        onTileWritten: onTileWritten).GetAwaiter().GetResult();
+                                        onTileWritten: onTileWritten, cancellationToken: cancellationToken).GetAwaiter().GetResult();
                                 }
                                 else
                                 {
@@ -236,7 +279,7 @@ namespace BioLib
                                         scaleX: exportLevel.ScaleX,
                                         scaleY: exportLevel.ScaleY,
                                         levelIndex: exportLevelIndex,
-                                        onTileWritten: onTileWritten).GetAwaiter().GetResult();
+                                        onTileWritten: onTileWritten, cancellationToken: cancellationToken).GetAwaiter().GetResult();
                                 }
                             }
                         }
@@ -258,23 +301,40 @@ namespace BioLib
                     sourceIsInterleavedRgb,
                     sourceChannelCount,
                     exportChannelCount,
-                    sourceIsBGRA);
-
-                WriteRootMetadata(outputDir, b, exportLevels);
+                    sourceIsBGRA, cancellationToken);
             }
-            catch (Exception e)
+            finally
             {
-                Console.WriteLine(e.ToString());
-                try
-                {
-                    File.WriteAllText(Path.Combine(outputDir, "save-error.txt"), e.ToString());
-                }
-                catch
-                {
-                }
+                writer.DisposeAsync().GetAwaiter().GetResult();
             }
 
-            Recorder.Record(BioLib.Recorder.GetCurrentMethodInfo(), false, b);
+            cancellationToken.ThrowIfCancellationRequested();
+            WriteRootMetadata(outputDir, b, exportLevels, cancellationToken);
+        }
+
+        internal static decimal EstimateV2ImageBytes(BioImage image)
+        {
+            var format = DetermineSourcePixelFormat(image);
+            bool interleaved = IsInterleavedRgbFormat(format);
+            int channels = GetExportChannelCount(image, interleaved, interleaved ? BioImage.GetBands(format) : 1);
+            long tilesPerPlane = CountTilesPerPlane(BuildExportLevels(image), CompatibilityTileSize, CompatibilityTileSize);
+            int bytesPerSample = Math.Max(1, DetermineSourceBitsPerSample(image) / 8);
+            return (decimal)tilesPerPlane * image.SizeT * image.SizeZ * channels * bytesPerSample
+                * CompatibilityTileSize * CompatibilityTileSize;
+        }
+
+        private static long CountTilesPerPlane(List<ExportLevelInfo> levels, int tileWidth, int tileHeight) =>
+            levels.Sum(level => ((level.SizeX + tileWidth - 1L) / tileWidth) * ((level.SizeY + tileHeight - 1L) / tileHeight));
+
+        private static Action? TileProgress(BioImage image, List<ExportLevelInfo> levels,
+            int channels, int tileWidth, int tileHeight, Action<double>? reportProgress)
+        {
+            if (reportProgress == null)
+                return null;
+
+            long total = CountTilesPerPlane(levels, tileWidth, tileHeight) * image.SizeT * image.SizeZ * channels;
+            long written = 0;
+            return () => reportProgress(++written * 100.0 / total);
         }
 
         // =====================================================================
@@ -301,7 +361,7 @@ namespace BioLib
             int srcChannelCount = 1,
             bool isBGRA         = false,
             int logicalC        = -1,
-            Action onTileWritten = null)
+            Action? onTileWritten = null, CancellationToken cancellationToken = default)
         {
             bool needsDeinterleave = rgbChannelIndex >= 0;
             int  srcC              = needsDeinterleave ? logicalC : c;
@@ -313,6 +373,7 @@ namespace BioLib
             {
                 for (int tileX = 0; tileX < lvlDesc.SizeX; tileX += tileW)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     // Clamp to image bounds — edge tiles may be smaller.
                     int actualW = Math.Min(tileW, lvlDesc.SizeX - tileX);
                     int actualH = Math.Min(tileH, lvlDesc.SizeY - tileY);
@@ -323,9 +384,9 @@ namespace BioLib
                     if (storedLevel != null || packedZarr)
                     {
                         byte[] sample = await ReadZarrExportSampleAsync(b, sourceLevel, storedLevel,
-                            t, z, c, tileX, tileY, actualW, actualH, bytesPerSample).ConfigureAwait(false);
+                            t, z, c, tileX, tileY, actualW, actualH, bytesPerSample, cancellationToken).ConfigureAwait(false);
                         await writer.WriteRegionAsync(t, c, z, tileY, tileX, actualH, actualW, sample,
-                            levelIndex: levelIndex).ConfigureAwait(false);
+                            levelIndex: levelIndex, ct: cancellationToken).ConfigureAwait(false);
                         onTileWritten?.Invoke();
                         continue;
                     }
@@ -438,7 +499,7 @@ namespace BioLib
                         tileY, tileX,
                         actualH, actualW,
                         pixelBytes,
-                        levelIndex: levelIndex).ConfigureAwait(false);
+                        levelIndex: levelIndex, ct: cancellationToken).ConfigureAwait(false);
                     onTileWritten?.Invoke();
                 }
             }
@@ -590,10 +651,17 @@ namespace BioLib
         /// </summary>
         public static void SaveROIs(BioImage b, string outputDir)
         {
+            WriteROIs(b, outputDir);
+            Recorder.Record(BioLib.Recorder.GetCurrentMethodInfo(), false, b, outputDir);
+        }
+
+        internal static void WriteROIs(BioImage b, string outputDir, CancellationToken cancellationToken = default)
+        {
             var dtos = new List<RoiDto>(b.Annotations.Count);
 
             foreach (ROI an in b.Annotations)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (an == null)
                     continue;
 
@@ -641,9 +709,8 @@ namespace BioLib
 
             var opts = new JsonSerializerOptions { WriteIndented = true };
             string json = JsonSerializer.Serialize(dtos, opts);
+            cancellationToken.ThrowIfCancellationRequested();
             File.WriteAllText(Path.Combine(outputDir, RoiFileName), json);
-
-            Recorder.Record(BioLib.Recorder.GetCurrentMethodInfo(), false, b, outputDir);
         }
 
         /// <summary>
@@ -652,7 +719,11 @@ namespace BioLib
         /// This improves compatibility with readers that still expect .zgroup
         /// / .zattrs / .zarray metadata.
         /// </summary>
-        public static void SaveV2Compatibility(BioImage image, string outputDir)
+        public static void SaveV2Compatibility(BioImage image, string outputDir) =>
+            WriteV2Compatibility(image, outputDir, null, CancellationToken.None);
+
+        private static void WriteV2Compatibility(BioImage image, string outputDir, Action<double>? reportProgress,
+            CancellationToken cancellationToken)
         {
             if (image == null)
                 return;
@@ -663,6 +734,7 @@ namespace BioLib
             if (!Directory.Exists(outputDir) && !outputDir.EndsWith(".zarr", StringComparison.OrdinalIgnoreCase))
                 return;
 
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 var sourcePixelFormat = DetermineSourcePixelFormat(image);
@@ -676,7 +748,7 @@ namespace BioLib
                 var multiscales = BuildExportMultiscales(image, exportLevels, "0.4");
                 var omeroNode = ZarrMetadataFixup.CreateRgbDisplayMetadata(image);
                 var attributes = new Dictionary<string, object> { ["multiscales"] = multiscales, ["omero"] = omeroNode };
-                AddCameraZarrAttributes(attributes, image, PreservesCameraPyramid(image, exportLevels));
+                AddCameraZarrAttributes(attributes, image, outputDir, PreservesCameraPyramid(image, exportLevels), cancellationToken);
                 WriteText(Path.Combine(outputDir, ".zattrs"), JsonSerializer.Serialize(attributes, new JsonSerializerOptions { WriteIndented = true }));
 
                 for (int i = 0; i < exportLevels.Count; i++)
@@ -684,7 +756,7 @@ namespace BioLib
                     var exportLevel = exportLevels[i];
                     var dtype = MapV2Dtype(sourcePixelFormat);
                     // WriteV2Chunks writes one Z plane per chunk and pads Y/X to the tile size.
-                    var chunks = new[] { 1, 1, 1, 512, 512 };
+                    var chunks = new[] { 1, 1, 1, CompatibilityTileSize, CompatibilityTileSize };
 
                     var arrayDoc = new
                     {
@@ -704,19 +776,15 @@ namespace BioLib
                     WriteText(Path.Combine(levelDir, ".zattrs"), JsonSerializer.Serialize(new { omero = omeroNode }, new JsonSerializerOptions { WriteIndented = true }));
                 }
 
-                WriteV2Chunks(outputDir, image, exportLevels, sourcePixelFormat, sourceIsInterleavedRgb, sourceChannelCount, exportChannelCount);
+                var onTileWritten = TileProgress(image, exportLevels, exportChannelCount, CompatibilityTileSize, CompatibilityTileSize, reportProgress);
+                WriteV2Chunks(outputDir, image, exportLevels, sourcePixelFormat, sourceIsInterleavedRgb, sourceChannelCount,
+                    exportChannelCount, onTileWritten, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
                 ZarrMetadataFixup.AddRgbDisplayMetadata(outputDir, image);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                Console.WriteLine($"Save Zarr v2 compatibility failed: {ex.Message}");
-                try
-                {
-                    File.WriteAllText(Path.Combine(outputDir, "save-v2-error.txt"), ex.ToString());
-                }
-                catch
-                {
-                }
+                throw new IOException($"Could not write Zarr v2 compatibility data. {ex.Message}", ex);
             }
         }
 
@@ -732,7 +800,8 @@ namespace BioLib
             bool sourceIsInterleavedRgb,
             int sourceChannelCount,
             int exportChannelCount,
-            bool sourceIsBGRA)
+            bool sourceIsBGRA,
+            CancellationToken cancellationToken)
         {
             var associatedLevels = BuildAssociatedLevelInfos(image);
             if (associatedLevels.Count == 0)
@@ -741,6 +810,7 @@ namespace BioLib
             var manifest = new List<object>();
             foreach (var associated in associatedLevels)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
                     string associatedDir = Path.Combine(outputDir, associated.Name);
@@ -761,7 +831,7 @@ namespace BioLib
                         new[]
                         {
                             new ResolutionLevelDescriptor(associated.SizeX, associated.SizeY, 1.0)
-                        }).Result;
+                        }, cancellationToken).GetAwaiter().GetResult();
 
                     try
                     {
@@ -784,7 +854,7 @@ namespace BioLib
                                         rgbChannelIndex: c,
                                         srcChannelCount: sourceChannelCount,
                                             isBGRA: sourceIsBGRA,
-                                            logicalC: 0).GetAwaiter().GetResult();
+                                            logicalC: 0, cancellationToken: cancellationToken).GetAwaiter().GetResult();
                                     }
                                     else
                                     {
@@ -795,7 +865,7 @@ namespace BioLib
                                         sourceLevelIndex: associated.SourceIndex,
                                         scaleX: 1.0,
                                         scaleY: 1.0,
-                                        levelIndex: 0).GetAwaiter().GetResult();
+                                        levelIndex: 0, cancellationToken: cancellationToken).GetAwaiter().GetResult();
                                     }
                                 }
                             }
@@ -816,16 +886,9 @@ namespace BioLib
                         sizeY = associated.SizeY
                     });
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    Console.WriteLine($"Save associated Zarr '{associated.Name}' failed: {ex.Message}");
-                    try
-                    {
-                        File.WriteAllText(Path.Combine(outputDir, $"save-associated-{associated.Name}-error.txt"), ex.ToString());
-                    }
-                    catch
-                    {
-                    }
+                    throw new IOException($"Could not export associated Zarr image '{associated.Name}'. {ex.Message}", ex);
                 }
             }
 
@@ -874,7 +937,9 @@ namespace BioLib
             AForge.PixelFormat sourcePixelFormat,
             bool sourceIsInterleavedRgb,
             int sourceChannelCount,
-            int exportChannelCount)
+            int exportChannelCount,
+            Action? onTileWritten,
+            CancellationToken cancellationToken)
         {
             for (int exportLevelIndex = 0; exportLevelIndex < exportLevels.Count; exportLevelIndex++)
             {
@@ -885,30 +950,31 @@ namespace BioLib
                 {
                     for (int z = 0; z < image.SizeZ; z++)
                     {
-                        for (int tileY = 0; tileY < exportLevel.SizeY; tileY += 512)
+                        for (int tileY = 0; tileY < exportLevel.SizeY; tileY += CompatibilityTileSize)
                         {
-                            for (int tileX = 0; tileX < exportLevel.SizeX; tileX += 512)
+                            for (int tileX = 0; tileX < exportLevel.SizeX; tileX += CompatibilityTileSize)
                             {
-                                int actualW = Math.Min(512, exportLevel.SizeX - tileX);
-                                int actualH = Math.Min(512, exportLevel.SizeY - tileY);
+                                int actualW = Math.Min(CompatibilityTileSize, exportLevel.SizeX - tileX);
+                                int actualH = Math.Min(CompatibilityTileSize, exportLevel.SizeY - tileY);
                                 if (actualW <= 0 || actualH <= 0)
                                     continue;
 
                                 for (int c = 0; c < exportChannelCount; c++)
                                 {
+                                    cancellationToken.ThrowIfCancellationRequested();
                                     byte[] planeBytes = GetV2PlaneBytes(
                                         image, exportLevel.SourceIndex, t, z, c,
                                         tileX, tileY, actualW, actualH,
                                         exportLevel.ScaleX, exportLevel.ScaleY,
-                                        sourceIsInterleavedRgb, sourceChannelCount, bytesPerSample, sourcePixelFormat).GetAwaiter().GetResult();
+                                        sourceIsInterleavedRgb, sourceChannelCount, bytesPerSample, sourcePixelFormat, cancellationToken).GetAwaiter().GetResult();
 
                                     byte[] chunkBytes = BuildV2ChunkBytes(
                                         planeBytes,
                                         actualW,
                                         actualH,
                                         bytesPerSample,
-                                        512,
-                                        512);
+                                        CompatibilityTileSize,
+                                        CompatibilityTileSize);
 
                                     string chunkPath = Path.Combine(
                                         outputDir,
@@ -916,13 +982,15 @@ namespace BioLib
                                         t.ToString(),
                                         c.ToString(),
                                         z.ToString(),
-                                        (tileY / 512).ToString(),
-                                        (tileX / 512).ToString());
+                                        (tileY / CompatibilityTileSize).ToString(),
+                                        (tileX / CompatibilityTileSize).ToString());
                                     string? chunkDir = Path.GetDirectoryName(chunkPath);
                                     if (!string.IsNullOrWhiteSpace(chunkDir))
                                         Directory.CreateDirectory(chunkDir);
 
+                                    cancellationToken.ThrowIfCancellationRequested();
                                     File.WriteAllBytes(chunkPath, chunkBytes);
+                                    onTileWritten?.Invoke();
                                 }
                             }
                         }
@@ -946,13 +1014,14 @@ namespace BioLib
             bool sourceIsInterleavedRgb,
             int sourceChannelCount,
             int bytesPerSample,
-            AForge.PixelFormat sourcePixelFormat)
+            AForge.PixelFormat sourcePixelFormat,
+            CancellationToken cancellationToken)
         {
             ResolutionLevelNode? storedLevel = GetStoredZarrLevel(image, levelIndex);
             if (storedLevel != null || PackedZarrRgb.IsPacked(image))
             {
                 return await ReadZarrExportSampleAsync(image, levelIndex, storedLevel, t, z, c,
-                    tileX, tileY, actualW, actualH, bytesPerSample).ConfigureAwait(false);
+                    tileX, tileY, actualW, actualH, bytesPerSample, cancellationToken).ConfigureAwait(false);
             }
 
             if (!sourceIsInterleavedRgb)
@@ -1071,12 +1140,13 @@ namespace BioLib
         }
 
         private static async Task<byte[]> ReadZarrExportSampleAsync(BioImage image, int level, ResolutionLevelNode? storedLevel,
-            int t, int z, int storedChannel, int x, int y, int width, int height, int sampleBytes)
+            int t, int z, int storedChannel, int x, int y, int width, int height, int sampleBytes, CancellationToken cancellationToken)
         {
             if (storedLevel != null)
             {
                 var region = await storedLevel.ReadTileAsync(x, y, width, height,
-                    z: z, c: storedChannel, t: t).ConfigureAwait(false);
+                    z: z, c: storedChannel, t: t, ct: cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
                 if (region?.Data?.Length != checked(width * height * sampleBytes))
                     throw new InvalidDataException($"Could not read the full stored tile at Z={z}, C={storedChannel}, T={t}, level {level}.");
                 return region.Data;
@@ -1329,6 +1399,7 @@ namespace BioLib
             string outputDir,
             CancellationToken ct = default)
         {
+            ct.ThrowIfCancellationRequested();
             if (image == null || overlays == null || overlays.Count == 0)
                 return;
 
@@ -1358,6 +1429,7 @@ namespace BioLib
 
             foreach (var roi in labelRois)
             {
+                ct.ThrowIfCancellationRequested();
                 int labelId = ParseLabelId(roi.Text, roiEntries.Count + 1);
                 if (labelId <= 0)
                     continue;
@@ -1379,36 +1451,39 @@ namespace BioLib
                 return;
 
             var exportLevels = BuildExportLevels(image);
-            if (baseWidth <= 0 || baseHeight <= 0)
-                return;
-
             using var store = new ZarrNET.Core.Zarr.Store.LocalFileSystemStore(outputDir);
-            var rootGroup = await ZarrNET.Core.Zarr.ZarrGroup.OpenRootAsync(store, ct).ConfigureAwait(false);
+            await ZarrNET.Core.Zarr.ZarrGroup.OpenRootAsync(store, ct).ConfigureAwait(false);
+            string labelsPath = Path.GetFullPath(Path.Combine(outputDir, "labels"));
+            string staging = Path.Combine(labelsPath, $".biogtk-labels-{Guid.NewGuid():N}");
+            bool includeV2 = File.Exists(Path.Combine(outputDir, ".zgroup"));
+            Directory.CreateDirectory(staging);
+            try
+            {
+                await WriteLabelPyramidAsync(staging, image, baseWidth, baseHeight, sizeT, sizeC, sizeZ,
+                    exportLevels, roiEntries, labelColors, includeV2, ct).ConfigureAwait(false);
+                PublishLabelPyramid(staging, labelsPath, includeV2, ct);
+            }
+            finally
+            {
+                if (Directory.Exists(staging))
+                    Directory.Delete(staging, recursive: true);
+            }
 
-            await WriteJsonAsync(
-                store,
-                "labels/zarr.json",
-                new
-                {
-                    zarr_format = 3,
-                    node_type   = "group",
-                    attributes   = new
-                    {
-                        ome = new
-                        {
-                            version = "0.5",
-                            labels = new[] { "0" }
-                        }
-                    }
-                },
-                ct).ConfigureAwait(false);
+            Recorder.Record(BioLib.Recorder.GetCurrentMethodInfo(), false, image, outputDir, labelRois.Count);
+        }
 
+        private static async System.Threading.Tasks.Task WriteLabelPyramidAsync(
+            string staging, BioImage image, int baseWidth, int baseHeight, int sizeT, int sizeC, int sizeZ,
+            List<ExportLevelInfo> exportLevels, List<(ROI Roi, int LabelId)> roiEntries,
+            Dictionary<int, AForge.Color> labelColors, bool includeV2, CancellationToken ct)
+        {
+            using var store = new ZarrNET.Core.Zarr.Store.LocalFileSystemStore(staging);
             var colors = labelColors
                 .OrderBy(kv => kv.Key)
                 .Select(kv => new Dictionary<string, object?>
                 {
                     ["label-value"] = kv.Key,
-                    ["rgba"] = new[] { kv.Value.R, kv.Value.G, kv.Value.B, kv.Value.A }
+                    ["rgba"] = new int[] { kv.Value.R, kv.Value.G, kv.Value.B, kv.Value.A }
                 })
                 .ToArray();
 
@@ -1446,7 +1521,7 @@ namespace BioLib
                 }
             };
 
-            await WriteJsonAsync(store, "labels/0/zarr.json", new
+            await WriteJsonAsync(store, "zarr.json", new
             {
                 zarr_format = 3,
                 node_type   = "group",
@@ -1456,68 +1531,36 @@ namespace BioLib
                 }
             }, ct).ConfigureAwait(false);
 
-            var labelGroup = await rootGroup.OpenGroupAsync("labels", ct).ConfigureAwait(false);
-            var labelImageGroup = await labelGroup.OpenGroupAsync("0", ct).ConfigureAwait(false);
+            var labelImageGroup = await ZarrNET.Core.Zarr.ZarrGroup.OpenRootAsync(store, ct).ConfigureAwait(false);
+            var planes = roiEntries.ToLookup(entry => (
+                T: Math.Clamp(entry.Roi.coord.T, 0, sizeT - 1),
+                C: Math.Clamp(entry.Roi.coord.C, 0, sizeC - 1),
+                Z: Math.Clamp(entry.Roi.coord.Z, 0, sizeZ - 1)));
 
             for (int levelIndex = 0; levelIndex < exportLevels.Count; levelIndex++)
             {
                 var exportLevel = exportLevels[levelIndex];
                 int levelWidth = exportLevel.SizeX;
                 int levelHeight = exportLevel.SizeY;
-                double scaleX = baseWidth > 0 ? levelWidth / (double)baseWidth : 1.0;
-                double scaleY = baseHeight > 0 ? levelHeight / (double)baseHeight : 1.0;
-
-                int planePixels = levelWidth * levelHeight;
-                int planeStride = planePixels;
-                int zStride = planeStride;
-                int cStride = zStride * sizeZ;
-                int tStride = cStride * sizeC;
-
-                var labelVolume = new short[planePixels * sizeZ * sizeC * sizeT];
-                foreach (var entry in roiEntries)
-                {
-                    var roi = entry.Roi;
-                    int labelId = entry.LabelId;
-
-                    int z = Math.Clamp(roi.coord.Z, 0, sizeZ - 1);
-                    int c = Math.Clamp(roi.coord.C, 0, sizeC - 1);
-                    int t = Math.Clamp(roi.coord.T, 0, sizeT - 1);
-                    int offset = (t * tStride) + (c * cStride) + (z * zStride);
-
-                    RasterizeRoi(
-                        labelVolume,
-                        levelWidth,
-                        levelHeight,
-                        roi,
-                        labelId,
-                        offset,
-                        scaleX,
-                        scaleY,
-                        image.Volume.Location.X,
-                        image.Volume.Location.Y,
-                        exportLevel.PhysicalSizeX,
-                        exportLevel.PhysicalSizeY);
-                }
-
+                ct.ThrowIfCancellationRequested();
+                var rasterScale = new LabelRasterScale(
+                    levelWidth / (double)baseWidth, levelHeight / (double)baseHeight,
+                    image.Volume.Location.X, image.Volume.Location.Y,
+                    exportLevel.PhysicalSizeX, exportLevel.PhysicalSizeY);
+                long[] shape = { sizeT, sizeC, sizeZ, levelHeight, levelWidth };
+                int[] chunkShape = { 1, 1, 1, Math.Min(512, levelHeight), Math.Min(512, levelWidth) };
                 var levelArrayDoc = new
                 {
                     zarr_format = 3,
                     node_type = "array",
-                    shape = new long[] { sizeT, sizeC, sizeZ, levelHeight, levelWidth },
+                    shape,
                     data_type = "int16",
                     chunk_grid = new
                     {
                         name = "regular",
                         configuration = new
                         {
-                            chunk_shape = new[]
-                            {
-                                1,
-                                1,
-                                1,
-                                Math.Min(512, levelHeight),
-                                Math.Min(512, levelWidth)
-                            }
+                            chunk_shape = chunkShape
                         }
                     },
                     chunk_key_encoding = new
@@ -1544,102 +1587,124 @@ namespace BioLib
                     }
                 };
 
-                await WriteJsonAsync(store, $"labels/0/{levelIndex}/zarr.json", levelArrayDoc, ct).ConfigureAwait(false);
-
-                var labelArray = await labelImageGroup.OpenArrayAsync(levelIndex.ToString(), ct).ConfigureAwait(false);
-                var labelBytes = new byte[labelVolume.Length * sizeof(short)];
-                Buffer.BlockCopy(labelVolume, 0, labelBytes, 0, labelBytes.Length);
-
-                await labelArray.WriteRegionAsync(
-                    new long[] { 0, 0, 0, 0, 0 },
-                    new long[] { sizeT, sizeC, sizeZ, levelHeight, levelWidth },
-                    labelBytes,
-                    ct).ConfigureAwait(false);
+                string levelName = levelIndex.ToString(CultureInfo.InvariantCulture);
+                await WriteJsonAsync(store, $"{levelName}/zarr.json", levelArrayDoc, ct).ConfigureAwait(false);
+                var labelArray = await labelImageGroup.OpenArrayAsync(levelName, ct).ConfigureAwait(false);
+                await WriteLabelTilesAsync(labelArray, planes, levelWidth, levelHeight, chunkShape[4], chunkShape[3],
+                    rasterScale, ct).ConfigureAwait(false);
+                if (includeV2)
+                {
+                    string levelPath = Path.Combine(staging, levelName);
+                    CopyV2LabelChunks(levelPath, ct);
+                    var labelV2Array = new
+                    {
+                        zarr_format = 2,
+                        shape,
+                        chunks = chunkShape,
+                        dtype = "<i2",
+                        compressor = new { id = "blosc", cname = "lz4", clevel = 5, shuffle = 1, blocksize = 0 },
+                        fill_value = 0,
+                        order = "C",
+                        filters = (object?)null,
+                        dimension_separator = "/"
+                    };
+                    WriteText(Path.Combine(levelPath, ".zarray"), JsonSerializer.Serialize(labelV2Array, new JsonSerializerOptions { WriteIndented = true }));
+                }
             }
 
-            WriteText(Path.Combine(outputDir, "labels", ".zgroup"), JsonSerializer.Serialize(new { zarr_format = 2 }, new JsonSerializerOptions { WriteIndented = true }));
-            WriteText(Path.Combine(outputDir, "labels", ".zattrs"), JsonSerializer.Serialize(new { labels = new[] { "0" } }, new JsonSerializerOptions { WriteIndented = true }));
-
-            WriteText(Path.Combine(outputDir, "labels", "0", ".zgroup"), JsonSerializer.Serialize(new { zarr_format = 2 }, new JsonSerializerOptions { WriteIndented = true }));
-
-            var labelV2Array = new
+            if (includeV2)
             {
-                zarr_format = 2,
-                shape = new long[] { sizeT, sizeC, sizeZ, baseHeight, baseWidth },
-                chunks = new[] { 1, 1, 1, Math.Min(512, baseHeight), Math.Min(512, baseWidth) },
-                dtype = "<i2",
-                compressor = new
-                {
-                    id = "blosc",
-                    cname = "lz4",
-                    clevel = 5,
-                    shuffle = 1,
-                    blocksize = 0
-                },
-                fill_value = 0,
-                order = "C",
-                filters = (object?)null,
-                dimension_separator = "/"
-            };
+                WriteText(Path.Combine(staging, ".zgroup"), JsonSerializer.Serialize(new { zarr_format = 2 }, new JsonSerializerOptions { WriteIndented = true }));
 
-            WriteText(Path.Combine(outputDir, "labels", "0", "0", ".zarray"), JsonSerializer.Serialize(labelV2Array, new JsonSerializerOptions { WriteIndented = true }));
-            var labelAttrs = new Dictionary<string, object?>
-            {
-                ["multiscales"] = new[]
+                var labelAttrs = new Dictionary<string, object?>
                 {
-                    new
+                    ["multiscales"] = new[]
                     {
-                        version = "0.4",
-                        name = "0",
-                        axes = new object[]
+                        new
                         {
-                            new { name = "t", type = "time" },
-                            new { name = "c", type = "channel" },
-                            new { name = "z", type = "space", unit = "micrometer" },
-                            new { name = "y", type = "space", unit = "micrometer" },
-                            new { name = "x", type = "space", unit = "micrometer" }
-                        },
-                        datasets = new[]
-                        {
-                            new
-                            {
-                                path = "0",
-                                coordinateTransformations = new object[]
-                                {
-                                    new
-                                    {
-                                        type = "scale",
-                                        scale = new[]
-                                        {
-                                            1.0,
-                                            1.0,
-                                            GetRootPhysicalSizeZ(image),
-                                            GetRootPhysicalSizeY(image),
-                                            GetRootPhysicalSizeX(image)
-                                        }
-                                    }
-                                }
-                            }
+                            version = "0.4",
+                            name = "0",
+                            axes = labelAxes,
+                            datasets = BuildExportDatasets(exportLevels)
                         }
-                    }
-                },
-                ["image-label"] = new Dictionary<string, object?>
-                {
-                    ["version"] = "0.4",
-                    ["source"] = new Dictionary<string, object?>
-                    {
-                        ["href"] = "../.."
                     },
-                    ["colors"] = colors,
-                    ["properties"] = Array.Empty<object>()
+                    ["image-label"] = new Dictionary<string, object?>
+                    {
+                        ["version"] = "0.4",
+                        ["source"] = new Dictionary<string, object?>
+                        {
+                            ["image"] = "../../"
+                        },
+                        ["colors"] = colors,
+                        ["properties"] = Array.Empty<object>()
+                    }
+                };
+
+                WriteText(
+                    Path.Combine(staging, ".zattrs"),
+                    JsonSerializer.Serialize(labelAttrs, new JsonSerializerOptions { WriteIndented = true }));
+            }
+
+        }
+
+        private static void PublishLabelPyramid(string staging, string labelsPath, bool includeV2, CancellationToken ct)
+        {
+            string destination = Path.Combine(labelsPath, "0");
+            string backup = staging + "-previous";
+            string groupDocument = JsonSerializer.Serialize(new
+            {
+                zarr_format = 3,
+                node_type = "group",
+                attributes = new { ome = new { version = "0.5", labels = new[] { "0" } } }
+            });
+
+            lock (s_labelPublishLock)
+            {
+                ct.ThrowIfCancellationRequested();
+                bool replaceExisting = Directory.Exists(destination);
+                if (replaceExisting)
+                    Directory.Move(destination, backup);
+                bool published = false;
+                try
+                {
+                    Directory.Move(staging, destination);
+                    published = true;
+                    if (includeV2)
+                    {
+                        WriteText(Path.Combine(labelsPath, ".zgroup"), JsonSerializer.Serialize(new { zarr_format = 2 }));
+                        WriteText(Path.Combine(labelsPath, ".zattrs"), JsonSerializer.Serialize(new { labels = new[] { "0" } }));
+                    }
+                    WriteText(Path.Combine(labelsPath, "zarr.json"), groupDocument);
                 }
-            };
+                catch
+                {
+                    if (published)
+                        Directory.Move(destination, staging);
+                    if (replaceExisting)
+                        Directory.Move(backup, destination);
+                    throw;
+                }
+            }
 
-            WriteText(
-                Path.Combine(outputDir, "labels", "0", ".zattrs"),
-                JsonSerializer.Serialize(labelAttrs, new JsonSerializerOptions { WriteIndented = true }));
+            if (Directory.Exists(backup))
+                Directory.Delete(backup, recursive: true);
+        }
 
-                Recorder.Record(BioLib.Recorder.GetCurrentMethodInfo(), false, image, outputDir, labelRois.Count);
+        private static void CopyV2LabelChunks(string levelPath, CancellationToken cancellationToken)
+        {
+            // The v2 label array uses the same chunk shape and Blosc codec as v3.
+            string chunks = Path.Combine(levelPath, "c");
+            if (!Directory.Exists(chunks))
+                return;
+
+            var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+            foreach (string source in Directory.EnumerateFiles(chunks, "*", options))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string target = Path.Combine(levelPath, Path.GetRelativePath(chunks, source));
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(source, target, overwrite: true);
+            }
         }
 
         /// <summary>
@@ -1847,213 +1912,225 @@ namespace BioLib
                    roi.type == ROI.Type.Label;
         }
 
-        private static void RasterizeRoi(
-            short[] labelPlane,
-            int imageWidth,
-            int imageHeight,
-            ROI roi,
-            int labelId,
-            int planeOffset,
-            double scaleX,
-            double scaleY,
-            double imageStageX,
-            double imageStageY,
-            double targetPhysicalSizeX,
-            double targetPhysicalSizeY)
-        {
-            if (roi == null || labelPlane == null || labelPlane.Length == 0)
-                return;
+        private readonly record struct LabelRasterScale(
+            double X, double Y, double StageX, double StageY, double PhysicalX, double PhysicalY);
 
-            if (roi.type == ROI.Type.Mask && roi.roiMask != null)
+        private readonly record struct LabelBounds(int Left, int Top, int Right, int Bottom)
+        {
+            public bool IsEmpty => Right < Left || Bottom < Top;
+
+            public LabelBounds Intersect(LabelBounds other) => new(
+                Math.Max(Left, other.Left), Math.Max(Top, other.Top),
+                Math.Min(Right, other.Right), Math.Min(Bottom, other.Bottom));
+        }
+
+        private readonly record struct LabelTile(short[] Pixels, LabelBounds Bounds)
+        {
+            private int Width => Bounds.Right - Bounds.Left + 1;
+            public int Length => Width * (Bounds.Bottom - Bounds.Top + 1);
+
+            public void Fill(int y, int left, int right, short label)
             {
-                RasterizeMask(
-                    labelPlane,
-                    imageWidth,
-                    imageHeight,
-                    roi.roiMask,
-                    labelId,
-                    planeOffset,
-                    imageStageX,
-                    imageStageY,
-                    targetPhysicalSizeX,
-                    targetPhysicalSizeY);
-                return;
+                Pixels.AsSpan((y - Bounds.Top) * Width + left - Bounds.Left, right - left + 1).Fill(label);
             }
 
-            int thickness = Math.Max(1, (int)Math.Round(Math.Max(1.0, roi.strokeWidth)));
-
-            switch (roi.type)
+            public void Plot(int x, int y, short label)
             {
-                case ROI.Type.Point:
-                case ROI.Type.Label:
-                    {
-                        var p = roi.Point;
-                        int px = (int)Math.Round(p.X * scaleX);
-                        int py = (int)Math.Round(p.Y * scaleY);
-                        PlotThickPoint(labelPlane, imageWidth, imageHeight, planeOffset, px, py, labelId, Math.Max(1, thickness));
-                        return;
-                    }
-
-                case ROI.Type.Line:
-                    {
-                        var pts = roi.GetPoints();
-                        if (pts == null || pts.Length < 2)
-                            return;
-
-                        DrawLine(labelPlane, imageWidth, imageHeight, planeOffset,
-                            (int)Math.Round(pts[0].X * scaleX), (int)Math.Round(pts[0].Y * scaleY),
-                            (int)Math.Round(pts[1].X * scaleX), (int)Math.Round(pts[1].Y * scaleY),
-                            labelId, thickness);
-                        return;
-                    }
-
-                case ROI.Type.Rectangle:
-                    FillRectangle(labelPlane, imageWidth, imageHeight, planeOffset, roi.BoundingBox, labelId, scaleX, scaleY);
-                    return;
-
-                case ROI.Type.Ellipse:
-                    FillEllipse(labelPlane, imageWidth, imageHeight, planeOffset, roi.BoundingBox, labelId, scaleX, scaleY);
-                    return;
-
-                case ROI.Type.Polygon:
-                    RasterizePolygonLike(labelPlane, imageWidth, imageHeight, planeOffset, roi, labelId, scaleX, scaleY, thickness);
-                    return;
-
-                case ROI.Type.Polyline:
-                    RasterizePolyline(labelPlane, imageWidth, imageHeight, planeOffset, roi, labelId, scaleX, scaleY, thickness);
-                    return;
-
-                case ROI.Type.Freeform:
-                    RasterizePolygonLike(labelPlane, imageWidth, imageHeight, planeOffset, roi, labelId, scaleX, scaleY, thickness);
-                    return;
+                Pixels[(y - Bounds.Top) * Width + x - Bounds.Left] = label;
             }
         }
 
-        private static void RasterizePolyline(short[] labelPlane, int imageWidth, int imageHeight, int planeOffset, ROI roi, int labelId, double scaleX, double scaleY, int thickness)
-        {
-            var pts = roi.GetPoints();
-            if (pts == null || pts.Length < 2)
-                return;
+        private sealed record LabelShape(
+            ROI.Type Type, short Value, LabelBounds Bounds, PointD[] Points,
+            int Radius = 0, bool Filled = false, MaskProjection? Mask = null);
 
-            for (int i = 0; i < pts.Length - 1; i++)
-            {
-                DrawLine(labelPlane, imageWidth, imageHeight, planeOffset,
-                    (int)Math.Round(pts[i].X * scaleX), (int)Math.Round(pts[i].Y * scaleY),
-                    (int)Math.Round(pts[i + 1].X * scaleX), (int)Math.Round(pts[i + 1].Y * scaleY),
-                    labelId, thickness);
-            }
+        private sealed record MaskProjection(ROI.Mask Mask, double PixelSizeX, double PixelSizeY, LabelRasterScale Scale)
+        {
+            public int X(int x) => (int)Math.Round(((Mask.X + x) * PixelSizeX - Scale.StageX) / Scale.PhysicalX);
+            public int Y(int y) => (int)Math.Round(((Mask.Y + y) * PixelSizeY - Scale.StageY) / Scale.PhysicalY);
         }
 
-        private static void RasterizePolygonLike(short[] labelPlane, int imageWidth, int imageHeight, int planeOffset, ROI roi, int labelId, double scaleX, double scaleY, int thickness)
+        private static async System.Threading.Tasks.Task WriteLabelTilesAsync(
+            ZarrNET.Core.Zarr.ZarrArray array, ILookup<(int T, int C, int Z), (ROI Roi, int LabelId)> planes,
+            int width, int height, int chunkWidth, int chunkHeight, LabelRasterScale scale, CancellationToken ct)
         {
-            var pts = roi.GetPoints();
-            if (pts == null || pts.Length == 0)
-                return;
-
-            if (pts.Length < 3)
+            var imageBounds = new LabelBounds(0, 0, width - 1, height - 1);
+            // Reuse a single pair of tile buffers, regardless of the image dimensions or number of planes.
+            var pixels = new short[chunkWidth * chunkHeight];
+            var bytes = new byte[pixels.Length * sizeof(short)];
+            foreach (var plane in planes)
             {
-                RasterizePolyline(labelPlane, imageWidth, imageHeight, planeOffset, roi, labelId, scaleX, scaleY, thickness);
-                return;
-            }
-
-            if (roi.type == ROI.Type.Freeform || roi.closed)
-            {
-                var scaled = pts.Select(p => new PointD(p.X * scaleX, p.Y * scaleY)).ToArray();
-                FillPolygon(labelPlane, imageWidth, imageHeight, planeOffset, scaled, labelId);
-            }
-            else
-            {
-                RasterizePolyline(labelPlane, imageWidth, imageHeight, planeOffset, roi, labelId, scaleX, scaleY, thickness);
-            }
-        }
-
-        private static void FillRectangle(short[] labelPlane, int imageWidth, int imageHeight, int planeOffset, AForge.RectangleD rect, int labelId, double scaleX, double scaleY)
-        {
-            double x0 = rect.X * scaleX;
-            double y0 = rect.Y * scaleY;
-            double x1 = (rect.X + rect.W) * scaleX;
-            double y1 = (rect.Y + rect.H) * scaleY;
-
-            int minX = Math.Max(0, (int)Math.Floor(Math.Min(x0, x1)));
-            int maxX = Math.Min(imageWidth - 1, (int)Math.Ceiling(Math.Max(x0, x1)));
-            int minY = Math.Max(0, (int)Math.Floor(Math.Min(y0, y1)));
-            int maxY = Math.Min(imageHeight - 1, (int)Math.Ceiling(Math.Max(y0, y1)));
-
-            for (int y = minY; y <= maxY; y++)
-            {
-                int rowOffset = planeOffset + (y * imageWidth);
-                for (int x = minX; x <= maxX; x++)
+                var shapes = new List<LabelShape>();
+                foreach (var entry in plane)
                 {
-                    if (rowOffset + x >= 0 && rowOffset + x < labelPlane.Length)
-                        labelPlane[rowOffset + x] = (short)Math.Clamp(labelId, short.MinValue, short.MaxValue);
+                    ct.ThrowIfCancellationRequested();
+                    var shape = PrepareLabelShape(entry.Roi, entry.LabelId, scale, imageBounds);
+                    if (shape != null)
+                        shapes.Add(shape);
+                }
+
+                if (shapes.Count == 0)
+                    continue;
+
+                int firstTileY = shapes.Min(shape => shape.Bounds.Top) / chunkHeight;
+                int lastTileY = shapes.Max(shape => shape.Bounds.Bottom) / chunkHeight;
+                for (int tileY = firstTileY; tileY <= lastTileY; tileY++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    int top = tileY * chunkHeight;
+                    int bottom = top + Math.Min(chunkHeight, height - top) - 1;
+                    var row = shapes.Where(shape => shape.Bounds.Top <= bottom && shape.Bounds.Bottom >= top).ToArray();
+                    int nextTileX = 0;
+                    // Visit only columns touched by a shape, while painting overlapping shapes in annotation order.
+                    foreach (var range in row.OrderBy(shape => shape.Bounds.Left))
+                    {
+                        int lastTileX = range.Bounds.Right / chunkWidth;
+                        for (int tileX = Math.Max(nextTileX, range.Bounds.Left / chunkWidth); tileX <= lastTileX; tileX++)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            int left = tileX * chunkWidth;
+                            int right = left + Math.Min(chunkWidth, width - left) - 1;
+                            var tile = new LabelTile(pixels, new LabelBounds(left, top, right, bottom));
+                            Array.Clear(pixels, 0, tile.Length);
+                            foreach (var shape in row)
+                            {
+                                if (shape.Bounds.Left <= right && shape.Bounds.Right >= left)
+                                    RasterizeLabelTile(tile, shape, ct);
+                            }
+
+                            // Missing chunks have the zero fill value. Sparse annotations need no background tile files.
+                            if (!ContainsLabel(pixels, tile.Length))
+                                continue;
+
+                            int byteCount = tile.Length * sizeof(short);
+                            Buffer.BlockCopy(pixels, 0, bytes, 0, byteCount);
+                            var (t, c, z) = plane.Key;
+                            await array.WriteRegionAsync(
+                                new long[] { t, c, z, top, left },
+                                new long[] { (long)t + 1, (long)c + 1, (long)z + 1, (long)bottom + 1, (long)right + 1 },
+                                bytes.AsMemory(0, byteCount), ct).ConfigureAwait(false);
+                        }
+                        nextTileX = Math.Max(nextTileX, lastTileX + 1);
+                    }
                 }
             }
         }
 
-        private static void FillEllipse(short[] labelPlane, int imageWidth, int imageHeight, int planeOffset, AForge.RectangleD rect, int labelId, double scaleX, double scaleY)
-        {
-            double x0 = rect.X * scaleX;
-            double y0 = rect.Y * scaleY;
-            double x1 = (rect.X + rect.W) * scaleX;
-            double y1 = (rect.Y + rect.H) * scaleY;
+        private static bool ContainsLabel(short[] pixels, int count) =>
+            pixels.AsSpan(0, count).ContainsAnyExcept((short)0);
 
-            double left = Math.Min(x0, x1);
-            double top = Math.Min(y0, y1);
-            double right = Math.Max(x0, x1);
-            double bottom = Math.Max(y0, y1);
-            double rx = (right - left) / 2.0;
-            double ry = (bottom - top) / 2.0;
+        private static LabelShape? PrepareLabelShape(ROI roi, int labelId, LabelRasterScale scale, LabelBounds imageBounds)
+        {
+            short label = (short)Math.Clamp(labelId, 1, short.MaxValue);
+            if (roi.type == ROI.Type.Mask)
+            {
+                var mask = roi.roiMask;
+                if (mask == null || mask.Width <= 0 || mask.Height <= 0)
+                    return null;
+                var projection = new MaskProjection(mask,
+                    mask.PhysicalSizeX > 0 ? mask.PhysicalSizeX : scale.PhysicalX,
+                    mask.PhysicalSizeY > 0 ? mask.PhysicalSizeY : scale.PhysicalY, scale);
+                var bounds = imageBounds.Intersect(new LabelBounds(
+                    projection.X(0), projection.Y(0), projection.X(mask.Width - 1), projection.Y(mask.Height - 1)));
+                return bounds.IsEmpty ? null : new LabelShape(roi.type, label, bounds, Array.Empty<PointD>(), Mask: projection);
+            }
+
+            PointD[] points;
+            if (roi.type is ROI.Type.Rectangle or ROI.Type.Ellipse)
+            {
+                var rect = roi.BoundingBox;
+                points = new[] { new PointD(rect.X, rect.Y), new PointD(rect.X + rect.W, rect.Y + rect.H) };
+            }
+            else if (roi.type is ROI.Type.Point or ROI.Type.Label)
+            {
+                points = new[] { roi.Point };
+            }
+            else
+            {
+                points = roi.GetPoints();
+                if (points == null || points.Length < 2)
+                    return null;
+            }
+
+            points = points.Select(point => new PointD(point.X * scale.X, point.Y * scale.Y)).ToArray();
+            if (points.Any(point => !double.IsFinite(point.X) || !double.IsFinite(point.Y)))
+                return null;
+
+            bool filled = roi.type is ROI.Type.Rectangle or ROI.Type.Ellipse ||
+                (points.Length >= 3 && (roi.type == ROI.Type.Freeform || (roi.type == ROI.Type.Polygon && roi.closed)));
+            int radius = filled ? 0 : (Math.Max(1, (int)Math.Round(Math.Max(1.0, roi.strokeWidth))) - 1) / 2;
+            double left = Math.Floor(points.Min(point => point.X)) - radius;
+            double top = Math.Floor(points.Min(point => point.Y)) - radius;
+            double right = Math.Ceiling(points.Max(point => point.X)) + radius;
+            double bottom = Math.Ceiling(points.Max(point => point.Y)) + radius;
+            if (right < imageBounds.Left || bottom < imageBounds.Top || left > imageBounds.Right || top > imageBounds.Bottom)
+                return null;
+            var clipped = new LabelBounds(
+                (int)Math.Max(left, imageBounds.Left), (int)Math.Max(top, imageBounds.Top),
+                (int)Math.Min(right, imageBounds.Right), (int)Math.Min(bottom, imageBounds.Bottom));
+            return new LabelShape(roi.type, label, clipped, points, radius, filled);
+        }
+
+        private static void RasterizeLabelTile(LabelTile tile, LabelShape shape, CancellationToken ct)
+        {
+            var clipped = tile.Bounds.Intersect(shape.Bounds);
+            if (shape.Mask is { } projection)
+            {
+                RasterizeMask(tile, clipped, projection, shape.Value, ct);
+                return;
+            }
+
+            switch (shape.Type)
+            {
+                case ROI.Type.Point:
+                case ROI.Type.Label:
+                    PlotThickPoint(tile, (int)Math.Round(shape.Points[0].X), (int)Math.Round(shape.Points[0].Y),
+                        shape.Value, shape.Radius);
+                    break;
+                case ROI.Type.Rectangle:
+                    for (int y = clipped.Top; y <= clipped.Bottom; y++)
+                        tile.Fill(y, clipped.Left, clipped.Right, shape.Value);
+                    break;
+                case ROI.Type.Ellipse:
+                    FillEllipse(tile, clipped, shape.Points[0], shape.Points[1], shape.Value);
+                    break;
+                case ROI.Type.Polygon or ROI.Type.Freeform when shape.Filled:
+                    for (int y = clipped.Top; y <= clipped.Bottom; y++)
+                        for (int x = clipped.Left; x <= clipped.Right; x++)
+                            if (PointInPolygon(x + 0.5, y + 0.5, shape.Points))
+                                tile.Plot(x, y, shape.Value);
+                    break;
+                default:
+                    int pointCount = shape.Type == ROI.Type.Line ? 2 : shape.Points.Length;
+                    for (int index = 1; index < pointCount; index++)
+                        DrawLabelLine(tile, shape.Points[index - 1], shape.Points[index], shape.Value, shape.Radius);
+                    break;
+            }
+        }
+
+        private static void FillEllipse(LabelTile tile, LabelBounds bounds, PointD start, PointD end, short label)
+        {
+            double left = Math.Min(start.X, end.X);
+            double top = Math.Min(start.Y, end.Y);
+            double rx = (Math.Max(start.X, end.X) - left) / 2.0;
+            double ry = (Math.Max(start.Y, end.Y) - top) / 2.0;
             if (rx <= 0 || ry <= 0)
             {
-                FillRectangle(labelPlane, imageWidth, imageHeight, planeOffset, rect, labelId, scaleX, scaleY);
+                for (int y = bounds.Top; y <= bounds.Bottom; y++)
+                    tile.Fill(y, bounds.Left, bounds.Right, label);
                 return;
             }
 
             double cx = left + rx;
             double cy = top + ry;
-            int minX = Math.Max(0, (int)Math.Floor(left));
-            int maxX = Math.Min(imageWidth - 1, (int)Math.Ceiling(right));
-            int minY = Math.Max(0, (int)Math.Floor(top));
-            int maxY = Math.Min(imageHeight - 1, (int)Math.Ceiling(bottom));
-
-            for (int y = minY; y <= maxY; y++)
+            for (int y = bounds.Top; y <= bounds.Bottom; y++)
             {
-                int rowOffset = planeOffset + (y * imageWidth);
                 double ny = ((y + 0.5) - cy) / ry;
-                for (int x = minX; x <= maxX; x++)
+                for (int x = bounds.Left; x <= bounds.Right; x++)
                 {
                     double nx = ((x + 0.5) - cx) / rx;
-                    if ((nx * nx) + (ny * ny) <= 1.0 && rowOffset + x >= 0 && rowOffset + x < labelPlane.Length)
-                        labelPlane[rowOffset + x] = (short)Math.Clamp(labelId, short.MinValue, short.MaxValue);
-                }
-            }
-        }
-
-        private static void FillPolygon(short[] labelPlane, int imageWidth, int imageHeight, int planeOffset, PointD[] points, int labelId)
-        {
-            if (points == null || points.Length < 3)
-                return;
-
-            double minX = points.Min(p => p.X);
-            double maxX = points.Max(p => p.X);
-            double minY = points.Min(p => p.Y);
-            double maxY = points.Max(p => p.Y);
-
-            int iMinX = Math.Max(0, (int)Math.Floor(minX));
-            int iMaxX = Math.Min(imageWidth - 1, (int)Math.Ceiling(maxX));
-            int iMinY = Math.Max(0, (int)Math.Floor(minY));
-            int iMaxY = Math.Min(imageHeight - 1, (int)Math.Ceiling(maxY));
-
-            for (int y = iMinY; y <= iMaxY; y++)
-            {
-                int rowOffset = planeOffset + (y * imageWidth);
-                for (int x = iMinX; x <= iMaxX; x++)
-                {
-                    if (!PointInPolygon(x + 0.5, y + 0.5, points))
-                        continue;
-
-                    if (rowOffset + x >= 0 && rowOffset + x < labelPlane.Length)
-                        labelPlane[rowOffset + x] = (short)Math.Clamp(labelId, short.MinValue, short.MaxValue);
+                    if ((nx * nx) + (ny * ny) <= 1.0)
+                        tile.Plot(x, y, label);
                 }
             }
         }
@@ -2081,103 +2158,79 @@ namespace BioLib
             return inside;
         }
 
-        private static void DrawLine(short[] labelPlane, int imageWidth, int imageHeight, int planeOffset, int x0, int y0, int x1, int y1, int labelId, int thickness)
+        private static void DrawLabelLine(LabelTile tile, PointD start, PointD end, short label, int radius)
         {
-            int dx = Math.Abs(x1 - x0);
-            int sx = x0 < x1 ? 1 : -1;
-            int dy = -Math.Abs(y1 - y0);
-            int sy = y0 < y1 ? 1 : -1;
-            int err = dx + dy;
-
-            while (true)
+            long x0 = (int)Math.Round(start.X);
+            long y0 = (int)Math.Round(start.Y);
+            long x1 = (int)Math.Round(end.X);
+            long y1 = (int)Math.Round(end.Y);
+            long dx = Math.Abs(x1 - x0);
+            long dy = Math.Abs(y1 - y0);
+            long sx = x0 < x1 ? 1 : -1;
+            long sy = y0 < y1 ? 1 : -1;
+            bool horizontal = dx >= dy;
+            long major = Math.Max(dx, dy);
+            long minor = Math.Min(dx, dy);
+            long min = horizontal ? tile.Bounds.Left : tile.Bounds.Top;
+            long max = horizontal ? tile.Bounds.Right : tile.Bounds.Bottom;
+            long origin = horizontal ? x0 : y0;
+            long direction = horizontal ? sx : sy;
+            long first = Math.Max(0, (direction > 0 ? min - origin : origin - max) - radius);
+            long last = Math.Min(major, (direction > 0 ? max - origin : origin - min) + radius);
+            for (long step = first; step <= last; step++)
             {
-                PlotThickPoint(labelPlane, imageWidth, imageHeight, planeOffset, x0, y0, labelId, thickness);
-                if (x0 == x1 && y0 == y1)
-                    break;
-
-                int e2 = 2 * err;
-                if (e2 >= dy)
-                {
-                    err += dy;
-                    x0 += sx;
-                }
-                if (e2 <= dx)
-                {
-                    err += dx;
-                    y0 += sy;
-                }
+                // Start at the original Bresenham offset so ties resolve the same way on either side of a tile boundary.
+                long offset = major == 0 ? 0 : (long)(((ulong)step * (ulong)minor + (ulong)(major / 2)) / (ulong)major);
+                PlotThickPoint(tile, x0 + sx * (horizontal ? step : offset), y0 + sy * (horizontal ? offset : step),
+                    label, radius);
             }
         }
 
-        private static void PlotThickPoint(short[] labelPlane, int imageWidth, int imageHeight, int planeOffset, int x, int y, int labelId, int thickness)
+        private static void PlotThickPoint(LabelTile tile, long x, long y, short label, int radius)
         {
-            int radius = Math.Max(0, (thickness - 1) / 2);
-            for (int yy = y - radius; yy <= y + radius; yy++)
-            {
-                if (yy < 0 || yy >= imageHeight)
-                    continue;
+            long left = Math.Max(tile.Bounds.Left, x - radius);
+            long right = Math.Min(tile.Bounds.Right, x + radius);
+            if (left > right)
+                return;
 
-                int rowOffset = planeOffset + (yy * imageWidth);
-                for (int xx = x - radius; xx <= x + radius; xx++)
-                {
-                    if (xx < 0 || xx >= imageWidth)
-                        continue;
-
-                    int index = rowOffset + xx;
-                    if (index >= 0 && index < labelPlane.Length)
-                        labelPlane[index] = (short)Math.Clamp(labelId, short.MinValue, short.MaxValue);
-                }
-            }
+            long bottom = Math.Min(tile.Bounds.Bottom, y + radius);
+            for (long yy = Math.Max(tile.Bounds.Top, y - radius); yy <= bottom; yy++)
+                tile.Fill((int)yy, (int)left, (int)right, label);
         }
 
-        private static void RasterizeMask(
-            short[] labelPlane,
-            int imageWidth,
-            int imageHeight,
-            ROI.Mask mask,
-            int labelId,
-            int planeOffset,
-            double imageStageX,
-            double imageStageY,
-            double targetPhysicalSizeX,
-            double targetPhysicalSizeY)
+        private static void RasterizeMask(LabelTile tile, LabelBounds bounds, MaskProjection projection, short label, CancellationToken ct)
         {
-            targetPhysicalSizeX = targetPhysicalSizeX > 0 ? targetPhysicalSizeX : 1.0;
-            targetPhysicalSizeY = targetPhysicalSizeY > 0 ? targetPhysicalSizeY : 1.0;
-            double maskPhysicalSizeX = mask.PhysicalSizeX > 0 ? mask.PhysicalSizeX : targetPhysicalSizeX;
-            double maskPhysicalSizeY = mask.PhysicalSizeY > 0 ? mask.PhysicalSizeY : targetPhysicalSizeY;
-
-            int startY = 0;
-            int startX = 0;
-            int endY = mask.Height;
-            int endX = mask.Width;
-
-            for (int y = startY; y < endY; y++)
+            var mask = projection.Mask;
+            int firstX = FindMaskStart(mask.Width, index => projection.X(index) >= bounds.Left);
+            int lastX = FindMaskStart(mask.Width, index => projection.X(index) > bounds.Right);
+            int firstY = FindMaskStart(mask.Height, index => projection.Y(index) >= bounds.Top);
+            int lastY = FindMaskStart(mask.Height, index => projection.Y(index) > bounds.Bottom);
+            for (int y = firstY; y < lastY; y++)
             {
-                double worldY = (mask.Y + y) * maskPhysicalSizeY;
-                int dstY = (int)Math.Round((worldY - imageStageY) / targetPhysicalSizeY);
-                if (dstY < 0 || dstY >= imageHeight)
-                    continue;
-
-                int rowOffset = dstY * imageWidth;
-
-                for (int x = startX; x < endX; x++)
+                ct.ThrowIfCancellationRequested();
+                int targetY = projection.Y(y);
+                for (int x = firstX; x < lastX; x++)
                 {
                     if (mask.GetValue(x, y) <= 0)
                         continue;
-
-                    double worldX = (mask.X + x) * maskPhysicalSizeX;
-                    int dstX = (int)Math.Round((worldX - imageStageX) / targetPhysicalSizeX);
-                    if (dstX < 0 || dstX >= imageWidth)
-                        continue;
-
-                    int index = planeOffset + rowOffset + dstX;
-                    if (index >= 0 && index < labelPlane.Length)
-                        labelPlane[index] = (short)Math.Clamp(labelId, short.MinValue, short.MaxValue);
+                    tile.Plot(projection.X(x), targetY, label);
                 }
             }
         }
 
+        private static int FindMaskStart(int length, Func<int, bool> reachesBound)
+        {
+            int start = 0;
+            while (start < length)
+            {
+                int midpoint = start + (length - start) / 2;
+                if (reachesBound(midpoint))
+                    length = midpoint;
+                else
+                    start = midpoint + 1;
+            }
+            return start;
+        }
         private static int GetAxisLength(AxisMetadata[] axes, long[] shape, string axisName)
         {
             for (int i = 0; i < axes.Length && i < shape.Length; i++)
@@ -2390,7 +2443,8 @@ namespace BioLib
             };
         }
 
-        private static void WriteRootMetadata(string outputDir, BioImage image, List<ExportLevelInfo> exportLevels)
+        private static void WriteRootMetadata(string outputDir, BioImage image, List<ExportLevelInfo> exportLevels,
+            CancellationToken cancellationToken)
         {
             var omeroNode = ZarrMetadataFixup.CreateRgbDisplayMetadata(image);
             var multiscales = BuildExportMultiscales(image, exportLevels, "0.5");
@@ -2398,7 +2452,7 @@ namespace BioLib
             {
                 ["ome"] = new { version = "0.5", multiscales, omero = omeroNode }
             };
-            AddCameraZarrAttributes(attributes, image, PreservesCameraPyramid(image, exportLevels));
+            AddCameraZarrAttributes(attributes, image, outputDir, PreservesCameraPyramid(image, exportLevels), cancellationToken);
             var rootDoc = new { zarr_format = 3, node_type = "group", attributes };
 
             WriteText(
@@ -2473,7 +2527,8 @@ namespace BioLib
             return list[0];
         }
 
-        private static void AddCameraZarrAttributes(Dictionary<string, object> attributes, BioImage image, bool exactPyramid)
+        private static void AddCameraZarrAttributes(Dictionary<string, object> attributes, BioImage image, string outputDir, bool exactPyramid,
+            CancellationToken cancellationToken)
         {
             bool hasCameraLayout = TryGetCameraLayout(image, out JsonElement original, out int samples, out string[] names);
             if (!hasCameraLayout)
@@ -2492,13 +2547,15 @@ namespace BioLib
             };
             if (hasCameraLayout)
             {
-                foreach (string key in new[] { "planeElapsedSeconds", "planeExposureSeconds", "planeFocusMicrometers" })
+                foreach (string key in new[] { "acquisitionStartUtc", "planeElapsedSeconds", "planeExposureSeconds",
+                    "planeFocusMicrometers", "planeStageXMicrometers", "planeStageYMicrometers" })
                 {
                     if (original.TryGetProperty(key, out JsonElement value))
                         camera[key] = value;
                 }
                 if (exactPyramid)
                 {
+                    CopyLocalMosaicFields(original, camera, image.SourceFile, outputDir, cancellationToken);
                     foreach (string key in new[] { "planeChecksums", "pyramidChecksums" })
                     {
                         if (original.TryGetProperty(key, out JsonElement value))
@@ -2508,6 +2565,61 @@ namespace BioLib
             }
 
             attributes["bioimager"] = camera;
+        }
+
+        private const string MosaicFieldsPath = "bioimager/mosaic-fields.jsonl";
+
+        private static void CopyLocalMosaicFields(JsonElement sourceMetadata, Dictionary<string, object> camera,
+            string sourceRoot, string outputRoot, CancellationToken cancellationToken)
+        {
+            if (!sourceMetadata.TryGetProperty("mosaicFields", out JsonElement fields) || fields.ValueKind != JsonValueKind.Object
+                || !fields.TryGetProperty("path", out JsonElement key) || key.ValueKind != JsonValueKind.String
+                || key.GetString() != MosaicFieldsPath)
+                return;
+
+            if (Uri.TryCreate(sourceRoot, UriKind.Absolute, out Uri sourceUri) && sourceUri.IsFile)
+                sourceRoot = sourceUri.LocalPath;
+            if (!Directory.Exists(sourceRoot))
+                return;
+
+            string source = Path.GetFullPath(Path.Combine(sourceRoot, MosaicFieldsPath));
+            if (!File.Exists(source))
+                throw new FileNotFoundException("The saved mosaic is missing its field record.", source);
+
+            string destination = Path.GetFullPath(Path.Combine(outputRoot, MosaicFieldsPath));
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (!source.Equals(destination, comparison))
+            {
+                string directory = Path.GetDirectoryName(destination)!;
+                Directory.CreateDirectory(directory);
+                if (IsLink(Path.GetDirectoryName(source)!) || IsLink(source) || IsLink(directory)
+                    || (File.Exists(destination) && IsLink(destination)))
+                    throw new IOException("The mosaic field record uses a symbolic link.");
+
+                string staging = Path.Combine(directory, $".mosaic-fields-{Guid.NewGuid():N}.tmp");
+                try
+                {
+                    using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 65536,
+                        FileOptions.Asynchronous | FileOptions.SequentialScan))
+                    using (var output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536,
+                        FileOptions.Asynchronous))
+                    {
+                        input.CopyToAsync(output, cancellationToken).GetAwaiter().GetResult();
+                    }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    File.Move(staging, destination, overwrite: true);
+                }
+                finally
+                {
+                    File.Delete(staging);
+                }
+            }
+
+            camera["mosaicFields"] = fields;
+            if (sourceMetadata.TryGetProperty("mosaicPlan", out JsonElement plan) && plan.ValueKind == JsonValueKind.Object)
+                camera["mosaicPlan"] = plan;
+
+            static bool IsLink(string path) => (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
         }
 
         private static object[] BuildExportDatasets(List<ExportLevelInfo> exportLevels)

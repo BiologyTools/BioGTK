@@ -16,6 +16,8 @@ namespace BioGTK
     {
         #region Properties
         private Builder _builder;
+        private readonly Button cancelButton = new("Cancel export") { NoShowAll = true };
+        private System.Action? requestCancel;
         
         /* A property that is used to update the progress bar. */
         public double ProgressValue
@@ -116,14 +118,35 @@ namespace BioGTK
             this.Title = title;
             this.statusLabel.Text = status;
             this.progLabel.Text = state;
+            if (progressBar.Parent is Fixed layout)
+                layout.Put(cancelButton, 19, 132);
+            cancelButton.Clicked += (_, _) => RequestCancel();
             DeleteEvent += Progress_DeleteEvent;
             App.ApplyStyles(this);
+        }
+
+        internal void SetCancellation(System.Action? cancel)
+        {
+            requestCancel = cancel;
+            cancelButton.Sensitive = cancel != null;
+            cancelButton.Visible = cancel != null;
+        }
+
+        private void RequestCancel()
+        {
+            if (requestCancel == null || !cancelButton.Sensitive)
+                return;
+            cancelButton.Sensitive = false;
+            requestCancel();
         }
 
         private void Progress_DeleteEvent(object o, DeleteEventArgs args)
         {
             args.RetVal = true;
-            Hide();
+            if (requestCancel != null)
+                RequestCancel();
+            else
+                Hide();
         }
 
         #endregion

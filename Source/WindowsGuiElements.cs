@@ -1,5 +1,6 @@
 #nullable enable
 
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -10,9 +11,9 @@ namespace BioGTK
     [SupportedOSPlatform("windows")]
     internal static class WindowsGuiElements
     {
-        private const int ProcessIdProperty = 30002;
         private const int ControlTypeProperty = 30003;
         private const int ScrollPatternAvailableProperty = 30034;
+        private const int ElementNotAvailable = unchecked((int)0x80040201);
         private const uint RootWindow = 2;
         private const uint ExtendedFrameBounds = 9;
         private const int VirtualScreenLeft = 76;
@@ -38,7 +39,7 @@ namespace BioGTK
                 var automation = (IUIAutomation)new CUIAutomation8();
                 var point = new tagPOINT { x = x, y = y };
                 var element = automation.ElementFromPoint(point);
-                var windowHandle = TopWindowAt(point);
+                var windowHandle = TopWindowAt(point, element);
                 if (element == null || windowHandle == IntPtr.Zero)
                     return null;
 
@@ -51,7 +52,7 @@ namespace BioGTK
 
                 return Describe(automation, window, element, x - bounds.left, y - bounds.top);
             }
-            catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException or System.ComponentModel.Win32Exception)
+            catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException or Win32Exception)
             {
                 return null;
             }
@@ -72,7 +73,7 @@ namespace BioGTK
                 var window = automation.ElementFromHandle(foreground);
                 return Describe(automation, window, element, 0, 0);
             }
-            catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException or System.ComponentModel.Win32Exception)
+            catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException or Win32Exception)
             {
                 return null;
             }
@@ -140,15 +141,16 @@ namespace BioGTK
             if (!Contains(bounds, position))
                 throw new InvalidOperationException($"The recorded point is outside “{target.Name}”.");
 
+            var hit = automation.ElementFromPoint(position);
             var windowHandle = (IntPtr)match.Window.CurrentNativeWindowHandle;
-            if (windowHandle != IntPtr.Zero && TopWindowAt(position) != windowHandle)
+            if (windowHandle != IntPtr.Zero && TopWindowAt(position, hit) != windowHandle)
             {
                 SetForegroundWindow(windowHandle);
-                if (TopWindowAt(position) != windowHandle)
+                hit = automation.ElementFromPoint(position);
+                if (TopWindowAt(position, hit) != windowHandle)
                     throw new InvalidOperationException($"Bring “{target.WindowName}” to the front before replaying.");
             }
 
-            var hit = automation.ElementFromPoint(position);
             if (wheel && hit != null)
                 hit = FindScrollTarget(automation, match.Window, hit, position);
             if (hit == null || automation.CompareElements(match.Element, hit) == 0)
@@ -180,23 +182,28 @@ namespace BioGTK
         private static (IUIAutomationElement Window, IUIAutomationElement Element) FindRecordedElement(IUIAutomation automation,
             GuiElementTarget target)
         {
-            var desktop = automation.GetRootElement();
             var matches = new List<(IUIAutomationElement Window, IUIAutomationElement Element)>();
             foreach (var process in Process.GetProcessesByName(target.ProcessName))
             {
                 using (process)
                 {
-                    var windows = desktop.FindAll(TreeScope.TreeScope_Children,
-                        automation.CreatePropertyCondition(ProcessIdProperty, process.Id));
-                    for (int i = 0; i < windows.Length; i++)
+                    // Owned popups can sit under their owner in UI Automation's tree.
+                    foreach (var handle in GetVisibleWindows((uint)process.Id))
                     {
-                        var window = windows.GetElement(i);
-                        if (!string.Equals(window.CurrentName, target.WindowName, StringComparison.Ordinal))
-                            continue;
+                        try
+                        {
+                            var window = automation.ElementFromHandle(handle);
+                            if (window == null || !string.Equals(window.CurrentName, target.WindowName, StringComparison.Ordinal))
+                                continue;
 
-                        var found = FindMatches(automation, window, target);
-                        if (target.Index < found.Count)
-                            matches.Add((window, found[target.Index]));
+                            var found = FindMatches(automation, window, target);
+                            if (target.Index < found.Count)
+                                matches.Add((window, found[target.Index]));
+                        }
+                        catch (COMException ex) when (ex.ErrorCode == ElementNotAvailable)
+                        {
+                            // The window closed while it was being inspected.
+                        }
                     }
                 }
             }
@@ -233,7 +240,39 @@ namespace BioGTK
                 : string.Equals(element.CurrentName, target.Name, StringComparison.Ordinal) &&
                   string.Equals(element.CurrentClassName, target.ClassName, StringComparison.Ordinal));
 
-        private static IntPtr TopWindowAt(tagPOINT point) => GetAncestor(WindowFromPoint(point), RootWindow);
+        private static List<nint> GetVisibleWindows(uint processId)
+        {
+            var windows = new List<nint>();
+            if (!EnumWindows((window, _) =>
+            {
+                GetWindowThreadProcessId(window, out uint windowProcessId);
+                if (windowProcessId == processId && IsWindowVisible(window))
+                    windows.Add(window);
+                return true;
+            }, 0))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            return windows;
+        }
+
+        private static IntPtr TopWindowAt(tagPOINT point, IUIAutomationElement? hit)
+        {
+            var window = WindowFromPoint(point);
+            // Some owned GTK popups are visible to UI Automation even when the native hit is empty.
+            if (window == 0 && hit != null)
+                window = (nint)hit.CurrentNativeWindowHandle;
+            return GetAncestor(window, RootWindow);
+        }
+
+        private delegate bool EnumWindowsCallback(nint window, nint parameter);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool EnumWindows(EnumWindowsCallback callback, nint parameter);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(nint window, out uint processId);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(nint window);
 
         [DllImport("user32.dll")]
         private static extern IntPtr WindowFromPoint(tagPOINT point);

@@ -1250,37 +1250,80 @@ namespace BioGTK
         }
         private async void SaveZarr_ButtonPressEvent(object o, ButtonPressEventArgs args)
         {
-            Gtk.FileChooserDialog filechooser =
-         new Gtk.FileChooserDialog("Choose Zarr file to save.",
-             this,
-             FileChooserAction.Save,
-             "Cancel", ResponseType.Cancel,
-             "Open", ResponseType.Accept);
+            BioImage image = ImageView.SelectedImage;
+            if (image == null)
+                return;
+
+            using var filechooser = new FileChooserDialog("Save OME-Zarr", this, FileChooserAction.Save,
+                "Cancel", ResponseType.Cancel, "Save", ResponseType.Accept);
+            var compatibility = new CheckButton("Include Zarr v2 compatibility files") { Active = true };
+            decimal extraBytes = Zarr.EstimateV2ImageBytes(image);
+            const decimal gibibyte = 1024m * 1024 * 1024;
+            string space = extraBytes >= gibibyte ? $"{extraBytes / gibibyte:N1} GiB" : $"{extraBytes / (1024m * 1024):N1} MiB";
+            var estimate = new Label($"Additional v2 image data  {space}") { Xalign = 0 };
+            compatibility.Toggled += (_, _) => estimate.Sensitive = compatibility.Active;
+            var options = new Box(Orientation.Vertical, 4);
+            options.PackStart(compatibility, false, false, 0);
+            options.PackStart(estimate, false, false, 0);
+            options.ShowAll();
+            filechooser.ExtraWidget = options;
             if (filechooser.Run() != (int)ResponseType.Accept)
                 return;
+            bool includeV2 = compatibility.Active;
+            string outputPath = filechooser.Filename;
             filechooser.Hide();
-            StartProgress("Saving Zarr", "Saving " + ImageView.SelectedImage.ID + " as Zarr file.");
+
+            using var cancellation = new CancellationTokenSource();
+            var cancellationLock = new object();
+            bool saving = true;
+            Exception? failure = null;
+            StartProgress("Saving Zarr", $"Saving {image.ID} as Zarr.", () =>
+            {
+                lock (cancellationLock)
+                {
+                    if (!saving)
+                        return;
+                    BioImage.Status = "Canceling Zarr export…";
+                    cancellation.Cancel();
+                }
+            });
             try
             {
-                string outputPath = filechooser.Filename;
-                BioImage image = ImageView.SelectedImage;
-                await Task.Run(() =>
+                MergeZarrLabelOverlaysIntoAnnotations(image);
+                await Task.Run(() => Zarr.SaveZarr(image, outputPath, includeV2, percent =>
                 {
-                    Zarr.SaveZarr(image, outputPath, percent =>
-                    {
-                        if (BioImage.Progress == 0)
-                            BioImage.Status = "Writing Zarr tiles";
-                        Volatile.Write(ref BioImage.Progress, (float)percent);
-                    });
-                    Zarr.SaveV2Compatibility(image, outputPath);
-                    MergeZarrLabelOverlaysIntoAnnotations(image);
-                    TrySaveZarrROIs(image, outputPath);
-                    TrySaveZarrLabelOverlays(image, outputPath);
-                });
+                    if (cancellation.IsCancellationRequested)
+                        return;
+                    BioImage.Status = includeV2 && percent > 50 ? "Writing Zarr v2 tiles" : "Writing Zarr tiles";
+                    Volatile.Write(ref BioImage.Progress, (float)percent);
+                }, staging =>
+                {
+                    BioImage.Status = "Saving Zarr annotations";
+                    Zarr.WriteROIs(image, staging, cancellation.Token);
+                    Zarr.SaveLabelOverlaysAsync(image, image.Annotations, staging, cancellation.Token).GetAwaiter().GetResult();
+                }, cancellation.Token));
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
             }
             finally
             {
+                lock (cancellationLock)
+                    saving = false;
                 StopProgress();
+            }
+
+            if (failure != null)
+            {
+                using var dialog = new MessageDialog(this, DialogFlags.Modal,
+                    MessageType.Error, ButtonsType.Ok, "{0}", failure.Message);
+                dialog.Title = "Zarr Export Failed";
+                dialog.Run();
+                dialog.Destroy();
             }
         }
 
@@ -2333,7 +2376,7 @@ namespace BioGTK
         {
             // These statuses accompany counted work, so the ETA can use
             // the current phase's rate once it has enough observations.
-            if (status is "Reading image planes." or "Reading tiles." or "Saving OME Image Metadata." or "Writing Zarr tiles")
+            if (status is "Reading image planes." or "Reading tiles." or "Saving OME Image Metadata." or "Writing Zarr tiles" or "Writing Zarr v2 tiles")
                 return status;
 
             if (status.StartsWith("Extracting ", StringComparison.Ordinal))
@@ -2345,7 +2388,7 @@ namespace BioGTK
 
             return null;
         }
-        private static void StartProgress(string titl, string status)
+        private static void StartProgress(string titl, string status, System.Action? requestCancel = null)
         {
             int runId = Interlocked.Increment(ref progressRunId);
             BioImage.Progress = 0;
@@ -2358,6 +2401,7 @@ namespace BioGTK
                     return;
 
                 progress.Title = titl;
+                progress.SetCancellation(requestCancel);
                 progress.UpdateSnapshot(0, status, FormatProgressTiming(TimeSpan.Zero, 0, null, false));
                 progress.ShowAll();
 
@@ -2397,6 +2441,7 @@ namespace BioGTK
             {
                 if (runId != Volatile.Read(ref progressRunId))
                     return;
+                progress.SetCancellation(null);
                 progress.Hide();
             });
         }
