@@ -8,7 +8,7 @@ using Microsoft.Win32.SafeHandles;
 namespace BioGTK
 {
     [SupportedOSPlatform("linux")]
-    internal sealed record X11GuiWindow(int ProcessId, string Title, int X, int Y)
+    internal sealed record X11GuiWindow(uint WindowId, int ProcessId, string Title, int X, int Y)
     {
         private const string Xcb = "libxcb.so.1";
         private const uint Cardinal = 6;
@@ -60,7 +60,7 @@ namespace BioGTK
                         if (pid > 0)
                         {
                             var title = ReadTitle(display, window);
-                            return new X11GuiWindow(pid, title, x - coordinates.X, y - coordinates.Y);
+                            return new X11GuiWindow(window, pid, title, x - coordinates.X, y - coordinates.Y);
                         }
                     }
 

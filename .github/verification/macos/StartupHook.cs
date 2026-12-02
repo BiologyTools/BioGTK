@@ -1,5 +1,7 @@
 using System;
+using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -23,7 +25,9 @@ internal static class StartupHook
             var bioLib = Assembly.Load("BioLib");
             var controller = bioLib.GetType("BioLib.Fiji", true)!;
             controller.GetMethod("InitializeCommandMetadata")!.Invoke(null, null);
-            var commands = Assembly.Load("BioGTK").GetType("BioGTK.ImageJCommands", true)!;
+            var bioGtk = Assembly.Load("BioGTK");
+            VerifyGuiAutomationBridge(bioGtk);
+            var commands = bioGtk.GetType("BioGTK.ImageJCommands", true)!;
             var run = commands.GetMethod("RunAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
             var java = Assembly.Load("IKVM.Java");
             var fiji = Assembly.Load("fiji");
@@ -37,6 +41,32 @@ internal static class StartupHook
             var inner = error.InnerException ?? error;
             inner.GetType().GetMethod("printStackTrace", Type.EmptyTypes)?.Invoke(inner, null);
             Environment.Exit(1);
+        }
+    }
+
+    private static void VerifyGuiAutomationBridge(Assembly bioGtk)
+    {
+        if (bioGtk.GetType("BioGTK.GuiAutomation") == null)
+            return;
+
+        var packagedLibrary = Path.Combine(AppContext.BaseDirectory, "libuiohook.dylib");
+        var library = NativeLibrary.Load(packagedLibrary);
+        try
+        {
+            var providerType = Assembly.Load("SharpHook").GetType("SharpHook.Providers.UioHookProvider", true)!;
+            var provider = providerType.GetProperty("Instance")!.GetValue(null)!;
+            var features = (Enum)providerType.GetMethod("GetOptionalFeatureSupport")!.Invoke(provider, null)!;
+            var required = (Enum)Enum.Parse(features.GetType(), "AbsoluteMouseMovement, AbsoluteMouseButtonCoordinates");
+            if (!features.HasFlag(required))
+                throw new InvalidOperationException($"The packaged macOS input hook reported unexpected capabilities: {features}.");
+
+            Console.WriteLine("The packaged macOS GUI input hook loaded and reported absolute pointer support.");
+            bool trusted = (bool)providerType.GetMethod("IsAxApiEnabled")!.Invoke(provider, new object[] { false })!;
+            Console.WriteLine($"Accessibility access for the packaged app: {(trusted ? "granted" : "unavailable")}.");
+        }
+        finally
+        {
+            NativeLibrary.Free(library);
         }
     }
 

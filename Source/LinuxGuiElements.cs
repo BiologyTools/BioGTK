@@ -34,7 +34,7 @@ namespace BioGTK
                 _ => string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"))
             });
 
-        internal static GuiElementTarget? Capture(short x, short y, bool wheel = false)
+        internal static GuiElementTarget? Capture(short x, short y, bool wheel = false, bool retryNewWindow = false)
         {
             lock (access)
             {
@@ -44,19 +44,13 @@ namespace BioGTK
                     if (top == null)
                         return null;
 
-                    using var desktop = GetDesktop();
-                    using var scope = FindWindowAt(desktop, top, x, y);
-                    if (scope == null)
-                        return null;
+                    var target = CaptureInWindow(top, x, y, wheel);
+                    if (target != null || !retryNewWindow)
+                        return target;
 
-                    using var hit = HitTest(scope, x, y);
-                    using var scroll = wheel ? FindScrollPane(scope, hit, x, y) : null;
-                    var element = scroll ?? hit;
-                    var path = GetPath(scope, element);
-                    if (path == null || !TryGetBounds(element, out var bounds) || !bounds.Contains(x, y))
-                        return null;
-
-                    return CreateTarget(top.ProcessId, path, checked(x - bounds.X), checked(y - bounds.Y));
+                    // A newly mapped X11 window can receive clicks before its AT-SPI tree is available.
+                    Thread.Sleep(50);
+                    return X11GuiWindow.FindAt(x, y) == top ? CaptureInWindow(top, x, y, wheel) : null;
                 }
                 catch (Exception ex) when (Unavailable(ex))
                 {
@@ -64,6 +58,23 @@ namespace BioGTK
                     return null;
                 }
             }
+        }
+
+        private static GuiElementTarget? CaptureInWindow(X11GuiWindow top, short x, short y, bool wheel)
+        {
+            using var desktop = GetDesktop();
+            using var scope = FindWindowAt(desktop, top, x, y);
+            if (scope == null)
+                return null;
+
+            using var hit = HitTest(scope, x, y);
+            using var scroll = wheel ? FindScrollPane(scope, hit, x, y) : null;
+            var element = scroll ?? hit;
+            var path = GetPath(scope, element);
+            if (path == null || !TryGetBounds(element, out var bounds) || !bounds.Contains(x, y))
+                return null;
+
+            return CreateTarget(top.ProcessId, path, checked(x - bounds.X), checked(y - bounds.Y));
         }
 
         internal static GuiElementTarget? CaptureFocus()
@@ -152,7 +163,7 @@ namespace BioGTK
         internal static (int X, int Y) Resolve(GuiElementTarget target, bool wheel = false) => WithTarget(target, (desktop, scope, element) =>
         {
             if (!TryGetBounds(element, out var bounds))
-                throw new InvalidOperationException($"The recorded control “{target.Name}” has no visible bounds.");
+                throw new GuiTargetNotReadyException($"The recorded control “{target.Name}” has no visible bounds.");
 
             int x = checked(bounds.X + target.OffsetX);
             int y = checked(bounds.Y + target.OffsetY);
@@ -275,7 +286,7 @@ namespace BioGTK
                         throw new InvalidOperationException($"More than one open window matches “{identity.Name}”.");
                     result = new OwnedWindow(pid, window.Retain());
                 }
-                return result ?? throw new InvalidOperationException($"The recorded window “{identity.Name}” was not found.");
+                return result ?? throw new GuiTargetNotReadyException($"The recorded window “{identity.Name}” was not found.");
             }
             catch
             {
@@ -426,7 +437,7 @@ namespace BioGTK
                         }
                     }
                     if (next == null)
-                        throw new InvalidOperationException($"The recorded control “{target.Name}” in “{target.WindowName}” was not found.");
+                        throw new GuiTargetNotReadyException($"The recorded control “{target.Name}” in “{target.WindowName}” was not found.");
                     current.Dispose();
                     current = next;
                 }

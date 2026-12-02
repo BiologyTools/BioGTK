@@ -19,16 +19,9 @@ namespace BioGTK
             if (image == null || string.IsNullOrWhiteSpace(zarrDir))
                 return;
 
-            var pixelFormat = GetSourcePixelFormat(image);
-            bool interleavedRgb = IsInterleavedRgb(pixelFormat);
-            int exportChannelCount = interleavedRgb && image.SizeC == 1
-                ? 3
-                : Math.Max(1, image.SizeC);
-
-            if (exportChannelCount <= 1)
-                return;
-
             var omeroNode = CreateRgbDisplayMetadata(image);
+            if (omeroNode["channels"] is not JsonArray { Count: > 1 })
+                return;
 
             PatchRootScaleMetadata(Path.Combine(zarrDir, "zarr.json"));
             PatchRootScaleMetadata(Path.Combine(zarrDir, ".zattrs"));
@@ -40,33 +33,52 @@ namespace BioGTK
         {
             var pixelFormat = GetSourcePixelFormat(image);
             bool interleavedRgb = IsInterleavedRgb(pixelFormat);
-            int exportChannelCount = interleavedRgb && image.SizeC == 1
-                ? 3
-                : Math.Max(1, image.SizeC);
+            string[]? cameraNames = null;
+            int samples = 1;
+            if (Zarr.TryGetCameraLayout(image, out _, out int cameraSamples, out string[] labels))
+            {
+                cameraNames = labels;
+                samples = cameraSamples;
+            }
+            else if (PackedZarrRgb.IsPacked(image))
+            {
+                cameraNames = image.Channels.Take(image.SizeC).Select(channel => channel.Name).ToArray();
+                samples = PackedZarrRgb.SamplesPerChannel;
+            }
+
+            int exportChannelCount = cameraNames != null
+                ? cameraNames.Length * samples
+                : interleavedRgb && image.SizeC == 1 ? 3 : Math.Max(1, image.SizeC);
             int maxValue = GetDisplayMaxValue(pixelFormat);
-            return BuildOmeroNode(exportChannelCount, maxValue, Path.GetFileNameWithoutExtension(image?.Filename));
+            return BuildOmeroNode(exportChannelCount, maxValue, Path.GetFileNameWithoutExtension(image?.Filename), cameraNames, samples);
         }
 
-        private static JsonObject BuildOmeroNode(int channelCount, int maxValue, string? imageName)
+        private static JsonObject BuildOmeroNode(int channelCount, int maxValue, string? imageName, string[]? cameraNames, int samples)
         {
             var channels = new JsonArray();
-            string[] labels = channelCount == 3
-                ? new[] { "Red", "Green", "Blue" }
-                : Enumerable.Range(1, channelCount).Select(i => $"Channel {i}").ToArray();
-            string[] colors = channelCount == 3
-                ? new[] { "FF0000", "00FF00", "0000FF" }
-                : Enumerable.Repeat("FFFFFF", channelCount).ToArray();
+            string[] rgbLabels = { "Red", "Green", "Blue" };
+            string[] rgbColors = { "FF0000", "00FF00", "0000FF" };
 
             for (int i = 0; i < channelCount; i++)
             {
+                string label;
+                if (cameraNames == null)
+                    label = channelCount == 3 ? rgbLabels[i] : $"Channel {i + 1}";
+                else if (samples == PackedZarrRgb.SamplesPerChannel)
+                    label = $"{cameraNames[i / samples]} {rgbLabels[i % samples]}";
+                else
+                    label = cameraNames[i];
+
+                bool displayRgb = cameraNames == null ? channelCount == 3 : samples == PackedZarrRgb.SamplesPerChannel;
+                string color = displayRgb ? rgbColors[i % rgbColors.Length] : "FFFFFF";
                 channels.Add(new JsonObject
                 {
                     ["active"] = true,
                     ["coefficient"] = 1,
-                    ["color"] = colors[i],
+                    ["color"] = color,
                     ["family"] = "linear",
                     ["inverted"] = false,
-                    ["label"] = labels[i],
+                    ["label"] = label,
                     ["window"] = new JsonObject
                     {
                         ["min"] = 0,

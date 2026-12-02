@@ -61,6 +61,12 @@ namespace BioGTK
             return new Recorder(builder, builder.GetObject("recorderWindow").Handle);
         }
 
+        internal static void ShowRecorder()
+        {
+            App.recorder.Show();
+            App.recorder.Present();
+        }
+
         /* The constructor for the class. */
         protected Recorder(Builder builder, IntPtr handle) : base(handle)
         {

@@ -8,13 +8,14 @@ namespace BioGTK
     internal sealed class GuiRecorderControls : Box
     {
         internal static readonly TimeSpan PlaybackDelay = TimeSpan.FromSeconds(2);
+        internal static string StopShortcut => OperatingSystem.IsMacOS() ? "F12 (hold Fn or Globe if needed)" : "F12";
 
         private readonly Window owner;
         private readonly Button start = new Button("Record GUI");
         private readonly Button play = new Button("Play");
         private readonly Button open = new Button("Open…");
         private readonly Button save = new Button("Save…");
-        private readonly Label status = new Label("Record desktop mouse and keyboard input. Use Stop or press F12 to finish.") { Xalign = 0, LineWrap = true };
+        private readonly Label status = new Label($"Record desktop mouse and keyboard input. Use Stop or press {StopShortcut} to finish.") { Xalign = 0, LineWrap = true };
         private GuiRecording? recording;
         private bool hasUnsavedRecording;
 
@@ -118,8 +119,8 @@ namespace BioGTK
             start.Sensitive = open.Sensitive = !busy;
             play.Sensitive = save.Sensitive = !busy && recording?.Events.Count > 0;
             play.TooltipText = recording?.NeedsPointerStart == true
-                ? "During the two-second countdown, place the pointer at the recording’s starting point. Press F12 to stop."
-                : "Playback begins after two seconds. Press F12 to stop.";
+                ? $"During the two-second countdown, place the pointer at the recording’s starting point. Press {StopShortcut} to stop."
+                : $"Playback begins after two seconds. Press {StopShortcut} to stop.";
         }
 
         private static string WithPointerInstructions(string message, GuiRecording? selected) =>
@@ -197,7 +198,23 @@ namespace BioGTK
 
             string directory = GuiAutomation.RecordingsDirectory;
             if (saving)
-                Directory.CreateDirectory(directory);
+            {
+                try
+                {
+                    Directory.CreateDirectory(directory);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Console.Error.WriteLine($"Unable to create the GUI recordings folder: {ex.Message}");
+                    directory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    chooser.ExtraWidget = new Label("The default recordings folder is unavailable. Choose where to save this recording.")
+                    {
+                        Xalign = 0,
+                        LineWrap = true,
+                        Visible = true
+                    };
+                }
+            }
             if (Directory.Exists(directory))
                 chooser.SetCurrentFolder(directory);
             if (saving)

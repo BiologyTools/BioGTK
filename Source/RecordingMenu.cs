@@ -6,6 +6,16 @@ namespace BioGTK
 {
     internal static class RecordingMenu
     {
+        internal static void AddGuiTo(MenuItem run, Window parent)
+        {
+            AddTo(run, parent, "GUI Recordings", App.GuiAutomation.GetSavedRecordingNames, async name =>
+            {
+                var recording = App.GuiAutomation.LoadSavedRecording(name);
+                if (GuiRecorderControls.ConfirmPlayback(parent, recording))
+                    await App.GuiAutomation.ReplayAsync(recording, GuiRecorderControls.PlaybackDelay, promptUserIfDisabled: true);
+            }, Recorder.ShowRecorder);
+        }
+
         internal static void AddTo(MenuItem run, Window parent, string label,
             Func<IReadOnlyList<string>> getNames, Func<string, Task> play, System.Action? openRecorder = null)
         {

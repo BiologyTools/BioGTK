@@ -12,6 +12,7 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Nodes;
 using ZarrNET;
 using ZarrNET.Core;
 using ZarrNET.Core.OmeZarr.Nodes;
@@ -125,9 +126,7 @@ namespace BioLib
             bool sourceIsInterleavedRgb = IsInterleavedRgbFormat(sourcePixelFormat);
             int sourceChannelCount = sourceIsInterleavedRgb ? BioImage.GetBands(sourcePixelFormat) : 1;
             bool sourceIsBGRA = IsBGRAFormat(sourcePixelFormat);
-            int exportChannelCount = sourceIsInterleavedRgb && b.SizeC == 1
-                ? Math.Min(3, sourceChannelCount)
-                : b.SizeC;
+            int exportChannelCount = GetExportChannelCount(b, sourceIsInterleavedRgb, sourceChannelCount);
 
             var bytesPerSample = bitsPerSample / 8;
             var zarrDataType   = MapDataType(bitsPerSample);
@@ -306,6 +305,9 @@ namespace BioLib
         {
             bool needsDeinterleave = rgbChannelIndex >= 0;
             int  srcC              = needsDeinterleave ? logicalC : c;
+            int sourceLevel = Math.Max(0, sourceLevelIndex);
+            ResolutionLevelNode? storedLevel = GetStoredZarrLevel(b, sourceLevel);
+            bool packedZarr = PackedZarrRgb.IsPacked(b);
 
             for (int tileY = 0; tileY < lvlDesc.SizeY; tileY += tileH)
             {
@@ -317,6 +319,16 @@ namespace BioLib
                     int pixelCount         = actualW * actualH;
                     int interleavedBytes   = pixelCount * srcChannelCount * bytesPerSample;
                     int singleChannelBytes = pixelCount * bytesPerSample;
+
+                    if (storedLevel != null || packedZarr)
+                    {
+                        byte[] sample = await ReadZarrExportSampleAsync(b, sourceLevel, storedLevel,
+                            t, z, c, tileX, tileY, actualW, actualH, bytesPerSample).ConfigureAwait(false);
+                        await writer.WriteRegionAsync(t, c, z, tileY, tileX, actualH, actualW, sample,
+                            levelIndex: levelIndex).ConfigureAwait(false);
+                        onTileWritten?.Invoke();
+                        continue;
+                    }
 
                     int frameIndex = b.GetFrameIndex(z, srcC, t);
 
@@ -656,46 +668,23 @@ namespace BioLib
                 var sourcePixelFormat = DetermineSourcePixelFormat(image);
                 bool sourceIsInterleavedRgb = IsInterleavedRgbFormat(sourcePixelFormat);
                 int sourceChannelCount = sourceIsInterleavedRgb ? BioImage.GetBands(sourcePixelFormat) : 1;
-                int exportChannelCount = sourceIsInterleavedRgb && image.SizeC == 1
-                    ? Math.Min(3, sourceChannelCount)
-                    : image.SizeC;
+                int exportChannelCount = GetExportChannelCount(image, sourceIsInterleavedRgb, sourceChannelCount);
 
                 WriteText(Path.Combine(outputDir, ".zgroup"), JsonSerializer.Serialize(new { zarr_format = 2 }, new JsonSerializerOptions { WriteIndented = true }));
 
                 var exportLevels = BuildExportLevels(image);
-                var multiscales = new[]
-                {
-                    new
-                    {
-                        version = "0.4",
-                        name = Path.GetFileNameWithoutExtension(image.Filename),
-                        axes = new object[]
-                        {
-                            new { name = "t", type = "time" },
-                            new { name = "c", type = "channel" },
-                            new { name = "z", type = "space", unit = "micrometer" },
-                            new { name = "y", type = "space", unit = "micrometer" },
-                            new { name = "x", type = "space", unit = "micrometer" }
-                        },
-                        datasets = BuildV2Datasets(image, exportLevels)
-                    }
-                };
-
+                var multiscales = BuildExportMultiscales(image, exportLevels, "0.4");
                 var omeroNode = ZarrMetadataFixup.CreateRgbDisplayMetadata(image);
-                WriteText(Path.Combine(outputDir, ".zattrs"), JsonSerializer.Serialize(new { multiscales, omero = omeroNode }, new JsonSerializerOptions { WriteIndented = true }));
+                var attributes = new Dictionary<string, object> { ["multiscales"] = multiscales, ["omero"] = omeroNode };
+                AddCameraZarrAttributes(attributes, image, PreservesCameraPyramid(image, exportLevels));
+                WriteText(Path.Combine(outputDir, ".zattrs"), JsonSerializer.Serialize(attributes, new JsonSerializerOptions { WriteIndented = true }));
 
                 for (int i = 0; i < exportLevels.Count; i++)
                 {
                     var exportLevel = exportLevels[i];
                     var dtype = MapV2Dtype(sourcePixelFormat);
-                    var chunks = new[]
-                    {
-                        1,
-                        1,
-                        Math.Max(1, image.SizeZ),
-                        Math.Min(512, exportLevel.SizeY),
-                        Math.Min(512, exportLevel.SizeX)
-                    };
+                    // WriteV2Chunks writes one Z plane per chunk and pads Y/X to the tile size.
+                    var chunks = new[] { 1, 1, 1, 512, 512 };
 
                     var arrayDoc = new
                     {
@@ -959,6 +948,13 @@ namespace BioLib
             int bytesPerSample,
             AForge.PixelFormat sourcePixelFormat)
         {
+            ResolutionLevelNode? storedLevel = GetStoredZarrLevel(image, levelIndex);
+            if (storedLevel != null || PackedZarrRgb.IsPacked(image))
+            {
+                return await ReadZarrExportSampleAsync(image, levelIndex, storedLevel, t, z, c,
+                    tileX, tileY, actualW, actualH, bytesPerSample).ConfigureAwait(false);
+            }
+
             if (!sourceIsInterleavedRgb)
             {
                 bool useDirectLevel0RawRead = levelIndex <= 0 ||
@@ -979,7 +975,7 @@ namespace BioLib
                 int srcY = Math.Max(0, (int)Math.Round(tileY * scaleY));
                 int srcW = Math.Max(1, (int)Math.Round(actualW * scaleX));
                 int srcH = Math.Max(1, (int)Math.Round(actualH * scaleY));
-                return await image.GetTileBytesRaw(
+                var source = await image.GetTileBytesRaw(
                     image.GetFrameIndex(z, c, t),
                     0,
                     srcX,
@@ -987,6 +983,7 @@ namespace BioLib
                     srcW,
                     srcH,
                     new AForge.ZCT(z, c, t)).ConfigureAwait(false);
+                return DownsampleRawNearest(source, srcW, srcH, actualW, actualH, bytesPerSample);
             }
 
             int frameIndex = image.GetFrameIndex(z, 0, t);
@@ -1056,6 +1053,45 @@ namespace BioLib
             bool actualIsBGRA = IsBGRAFormat(sourcePixelFormat) || inferredChannelCount == 4 || IsBGRAFormat(tilePixelFormat);
             int srcByteIndex = actualIsBGRA ? (2 - c) : c;
             return DeinterleaveChannel(pixelBytes, srcByteIndex, inferredChannelCount, bytesPerSample, pixelCount);
+        }
+
+        private static int GetExportChannelCount(BioImage image, bool interleaved, int bands)
+        {
+            if (TryGetCameraLayout(image, out _, out int samples, out string[] names))
+                return checked(names.Length * samples);
+            if (PackedZarrRgb.IsPacked(image))
+                return checked(image.SizeC * PackedZarrRgb.SamplesPerChannel);
+            return interleaved && image.SizeC == 1 ? Math.Min(3, bands) : image.SizeC;
+        }
+
+        private static ResolutionLevelNode? GetStoredZarrLevel(BioImage image, int level)
+        {
+            return image.IsZarrSource && image.Type != BioImage.ImageType.well &&
+                level >= 0 && image.levels?.Count > level ? image.levels[level] : null;
+        }
+
+        private static async Task<byte[]> ReadZarrExportSampleAsync(BioImage image, int level, ResolutionLevelNode? storedLevel,
+            int t, int z, int storedChannel, int x, int y, int width, int height, int sampleBytes)
+        {
+            if (storedLevel != null)
+            {
+                var region = await storedLevel.ReadTileAsync(x, y, width, height,
+                    z: z, c: storedChannel, t: t).ConfigureAwait(false);
+                if (region?.Data?.Length != checked(width * height * sampleBytes))
+                    throw new InvalidDataException($"Could not read the full stored tile at Z={z}, C={storedChannel}, T={t}, level {level}.");
+                return region.Data;
+            }
+
+            int logicalChannel = storedChannel / PackedZarrRgb.SamplesPerChannel;
+            int sample = storedChannel % PackedZarrRgb.SamplesPerChannel;
+            var coordinate = new AForge.ZCT(z, logicalChannel, t);
+            using var tile = await image.GetTile(image.GetFrameIndex(z, logicalChannel, t), level,
+                x, y, width, height, coordinate, true).ConfigureAwait(false);
+            if (tile == null || tile.RGBChannelsCount < PackedZarrRgb.SamplesPerChannel ||
+                tile.Width != width || tile.Height != height || tile.BitsPerPixel != sampleBytes * 8)
+                throw new InvalidDataException($"Could not read the packed RGB tile at Z={z}, C={logicalChannel}, T={t}, level {level}.");
+
+            return DeinterleaveChannel(tile.Bytes, 2 - sample, tile.RGBChannelsCount, sampleBytes, width * height);
         }
 
         private static byte[] DownsampleBgraNearest(byte[] source, int sourceWidth, int sourceHeight, int targetWidth, int targetHeight)
@@ -1395,7 +1431,7 @@ namespace BioLib
                         version = "0.5",
                         name = "0",
                         axes = labelAxes,
-                        datasets = BuildV3Datasets(exportLevels)
+                        datasets = BuildExportDatasets(exportLevels)
                     }
                 },
                 ["image-label"] = new Dictionary<string, object?>
@@ -2323,44 +2359,23 @@ namespace BioLib
             return mask;
         }
 
-        private static object[] BuildV2Datasets(BioImage image, List<ExportLevelInfo> exportLevels)
+        private static object[] BuildExportMultiscales(BioImage image, List<ExportLevelInfo> exportLevels, string version)
         {
-            var datasets = new List<object>();
-            for (int i = 0; i < exportLevels.Count; i++)
+            if (PreservesCameraPyramid(image, exportLevels) && GetCameraMultiscale(image) is { } original)
             {
-                var exportLevel = exportLevels[i];
-                datasets.Add(new
-                {
-                    path = i.ToString(),
-                    coordinateTransformations = new object[]
-                    {
-                        new
-                        {
-                            type = "scale",
-                            scale = new[]
-                            {
-                                1.0,
-                                1.0,
-                                exportLevel.PhysicalSizeZ > 0 ? exportLevel.PhysicalSizeZ : 1.0,
-                                exportLevel.PhysicalSizeY > 0 ? exportLevel.PhysicalSizeY : 1.0,
-                                exportLevel.PhysicalSizeX > 0 ? exportLevel.PhysicalSizeX : 1.0
-                            }
-                        }
-                    }
-                });
+                var multiscale = JsonNode.Parse(original.GetRawText())!.AsObject();
+                multiscale["version"] = version;
+                var datasets = multiscale["datasets"]!.AsArray();
+                for (int i = 0; i < datasets.Count; i++)
+                    datasets[i]!["path"] = i.ToString(CultureInfo.InvariantCulture);
+                return new object[] { multiscale };
             }
 
-            return datasets.ToArray();
-        }
-
-        private static void WriteRootMetadata(string outputDir, BioImage image, List<ExportLevelInfo> exportLevels)
-        {
-            var omeroNode = ZarrMetadataFixup.CreateRgbDisplayMetadata(image);
-            var multiscales = new[]
+            return new object[]
             {
                 new
                 {
-                    version = "0.5",
+                    version,
                     name = Path.GetFileNameWithoutExtension(image.Filename),
                     axes = new object[]
                     {
@@ -2370,31 +2385,132 @@ namespace BioLib
                         new { name = "y", type = "space", unit = "micrometer" },
                         new { name = "x", type = "space", unit = "micrometer" }
                     },
-                    datasets = BuildV3Datasets(exportLevels)
+                    datasets = BuildExportDatasets(exportLevels)
                 }
             };
+        }
 
-            var rootDoc = new
+        private static void WriteRootMetadata(string outputDir, BioImage image, List<ExportLevelInfo> exportLevels)
+        {
+            var omeroNode = ZarrMetadataFixup.CreateRgbDisplayMetadata(image);
+            var multiscales = BuildExportMultiscales(image, exportLevels, "0.5");
+            var attributes = new Dictionary<string, object>
             {
-                zarr_format = 3,
-                node_type = "group",
-                attributes = new
-                {
-                    ome = new
-                    {
-                        version = "0.5",
-                        multiscales,
-                        omero = omeroNode
-                    }
-                }
+                ["ome"] = new { version = "0.5", multiscales, omero = omeroNode }
             };
+            AddCameraZarrAttributes(attributes, image, PreservesCameraPyramid(image, exportLevels));
+            var rootDoc = new { zarr_format = 3, node_type = "group", attributes };
 
             WriteText(
                 Path.Combine(outputDir, "zarr.json"),
                 JsonSerializer.Serialize(rootDoc, new JsonSerializerOptions { WriteIndented = true }));
         }
 
-        private static object[] BuildV3Datasets(List<ExportLevelInfo> exportLevels)
+        internal static bool TryGetCameraLayout(BioImage image, out JsonElement camera, out int samples, out string[] names)
+        {
+            camera = default;
+            samples = 1;
+            names = Array.Empty<string>();
+            if (GetStoredZarrLevel(image, 0) is not { } level || level.Shape.Length != 5 ||
+                image.zarrReader?.RawAttributes is not { ValueKind: JsonValueKind.Object } source ||
+                !source.TryGetProperty("bioimager", out camera) || camera.ValueKind != JsonValueKind.Object ||
+                !camera.TryGetProperty("samplesPerChannel", out JsonElement count) ||
+                count.ValueKind != JsonValueKind.Number || !count.TryGetInt32(out samples) || samples is not (1 or 3) ||
+                !camera.TryGetProperty("cameraChannelNames", out JsonElement channels) ||
+                channels.ValueKind != JsonValueKind.Array ||
+                channels.GetArrayLength() <= 0 || (long)channels.GetArrayLength() * samples != level.Shape[1])
+                return false;
+
+            var sourceNames = channels.EnumerateArray().Select((channel, i) =>
+                channel.ValueKind == JsonValueKind.String ? channel.GetString() ?? $"Channel {i + 1}" : $"Channel {i + 1}").ToArray();
+            names = image.SizeC == sourceNames.Length && image.Channels.Count >= sourceNames.Length
+                ? image.Channels.Take(sourceNames.Length).Select((channel, i) =>
+                    string.IsNullOrWhiteSpace(channel.Name) ? sourceNames[i] : channel.Name).ToArray()
+                : sourceNames;
+            return true;
+        }
+
+        private static bool PreservesCameraPyramid(BioImage image, List<ExportLevelInfo> exportLevels)
+        {
+            if (!TryGetCameraLayout(image, out _, out int samples, out string[] names) ||
+                GetCameraMultiscale(image) is not { } multiscale ||
+                !multiscale.TryGetProperty("datasets", out JsonElement datasets) ||
+                datasets.ValueKind != JsonValueKind.Array ||
+                datasets.GetArrayLength() != exportLevels.Count || image.levels.Count != exportLevels.Count)
+                return false;
+
+            for (int i = 0; i < exportLevels.Count; i++)
+            {
+                var export = exportLevels[i];
+                var shape = image.levels[i].Shape;
+                if (export.SourceIndex != i || datasets[i].ValueKind != JsonValueKind.Object || shape.Length != 5 ||
+                    shape[0] != image.SizeT || shape[1] != names.Length * samples || shape[2] != image.SizeZ ||
+                    shape[3] != export.SizeY || shape[4] != export.SizeX)
+                    return false;
+            }
+            return true;
+        }
+
+        private static JsonElement? GetCameraMultiscale(BioImage image)
+        {
+            if (image.zarrReader?.RawAttributes is not { ValueKind: JsonValueKind.Object } source)
+                return null;
+            if (source.TryGetProperty("ome", out JsonElement ome) && ome.ValueKind == JsonValueKind.Object)
+                source = ome;
+            if (!source.TryGetProperty("multiscales", out JsonElement list) || list.ValueKind != JsonValueKind.Array ||
+                list.GetArrayLength() != 1 || list[0].ValueKind != JsonValueKind.Object ||
+                !list[0].TryGetProperty("axes", out JsonElement axes) || axes.ValueKind != JsonValueKind.Array ||
+                axes.GetArrayLength() != 5)
+                return null;
+
+            string[] writtenAxes = { "t", "c", "z", "y", "x" };
+            for (int i = 0; i < writtenAxes.Length; i++)
+            {
+                if (axes[i].ValueKind != JsonValueKind.Object || !axes[i].TryGetProperty("name", out JsonElement name) ||
+                    name.ValueKind != JsonValueKind.String || name.GetString() != writtenAxes[i])
+                    return null;
+            }
+            return list[0];
+        }
+
+        private static void AddCameraZarrAttributes(Dictionary<string, object> attributes, BioImage image, bool exactPyramid)
+        {
+            bool hasCameraLayout = TryGetCameraLayout(image, out JsonElement original, out int samples, out string[] names);
+            if (!hasCameraLayout)
+            {
+                if (!PackedZarrRgb.IsPacked(image))
+                    return;
+
+                samples = PackedZarrRgb.SamplesPerChannel;
+                names = image.Channels.Take(image.SizeC).Select(channel => channel.Name).ToArray();
+            }
+
+            var camera = new Dictionary<string, object>
+            {
+                ["cameraChannelNames"] = names,
+                ["samplesPerChannel"] = samples
+            };
+            if (hasCameraLayout)
+            {
+                foreach (string key in new[] { "planeElapsedSeconds", "planeExposureSeconds", "planeFocusMicrometers" })
+                {
+                    if (original.TryGetProperty(key, out JsonElement value))
+                        camera[key] = value;
+                }
+                if (exactPyramid)
+                {
+                    foreach (string key in new[] { "planeChecksums", "pyramidChecksums" })
+                    {
+                        if (original.TryGetProperty(key, out JsonElement value))
+                            camera[key] = value;
+                    }
+                }
+            }
+
+            attributes["bioimager"] = camera;
+        }
+
+        private static object[] BuildExportDatasets(List<ExportLevelInfo> exportLevels)
         {
             var datasets = new List<object>();
             for (int i = 0; i < exportLevels.Count; i++)
@@ -2449,8 +2565,10 @@ namespace BioLib
             int lastSizeX = int.MaxValue;
             int lastSizeY = int.MaxValue;
             bool haveLast = false;
+            int resolutionCount = TryGetCameraLayout(b, out _, out _, out _)
+                ? Math.Min(b.Resolutions.Count, b.levels.Count) : b.Resolutions.Count;
 
-            for (int sourceIndex = 0; sourceIndex < b.Resolutions.Count; sourceIndex++)
+            for (int sourceIndex = 0; sourceIndex < resolutionCount; sourceIndex++)
             {
                 var res = b.Resolutions[sourceIndex];
                 if (res.SizeX <= 0 || res.SizeY <= 0)

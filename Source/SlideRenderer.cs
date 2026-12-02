@@ -207,22 +207,21 @@ namespace BioGTK
                 return false;
 
             ResolutionLevelNode levelNode = levels[sampleLevel];
-            bool packedPlanarRgb = image.Resolutions[0].PixelFormat == PixelFormat.Format48bppRgb &&
-                                   image.Channels.Count == 1;
-            int sourceChannelCount = packedPlanarRgb
-                ? Math.Max(3, image.RGBChannelCount)
-                : image.Channels.Count;
+            bool packedPlanarRgb = PackedZarrRgb.IsPacked(image) ||
+                (image.Resolutions[0].PixelFormat == PixelFormat.Format48bppRgb && image.Channels.Count == 1);
             var imageStatistics = new Statistics(image.bitsPerPixel > 8);
             bool gotAnyStatistics = false;
 
             for (int channelIndex = 0; channelIndex < image.Channels.Count; channelIndex++)
             {
-                int samplesForChannel = packedPlanarRgb ? sourceChannelCount : 1;
+                int samplesForChannel = packedPlanarRgb ? PackedZarrRgb.SamplesPerChannel : 1;
                 var channelStatistics = new Statistics[samplesForChannel];
                 for (int sample = 0; sample < samplesForChannel; sample++)
                 {
                     ct.ThrowIfCancellationRequested();
-                    int sourceChannel = packedPlanarRgb ? sample : channelIndex;
+                    int sourceChannel = packedPlanarRgb
+                        ? PackedZarrRgb.GetStoredChannel(channelIndex, sample)
+                        : channelIndex;
                     var plane = await levelNode.ReadTileAsync(
                         0, 0, width, height,
                         z: coordinate.Z,
@@ -282,7 +281,7 @@ namespace BioGTK
             var plane = await levels[0].ReadTileAsync(
                 pixelX, pixelY, 1, 1,
                 z: coordinate.Z,
-                c: coordinate.C,
+                c: PackedZarrRgb.IsPacked(image) ? PackedZarrRgb.GetStoredChannel(coordinate.C, 0) : coordinate.C,
                 t: coordinate.T,
                 ct: ct).ConfigureAwait(false);
             byte[] data = plane?.Data;
@@ -944,7 +943,15 @@ namespace BioGTK
                 // HttpZarrStore owns remote timeout and retry policy. Supplying a
                 // second CancelAfter token here aborts its transport stream and
                 // turns an ordinary slow tile into a TaskCanceledException.
-                if (ShouldComposeRgbTile())
+                BioImage image = _slideBase?.Image?.BioImage;
+                bool compose = ShouldComposeRgbTile();
+                if (!_useOpenSlide && PackedZarrRgb.IsPacked(image))
+                {
+                    var samples = compose ? PackedZarrRgb.GetDisplaySamples(image) : ((int, int, int)?)null;
+                    return await PackedZarrRgb.ReadSlideTileAsync(_slideBase, tileInfo, coordinate, samples, ct)
+                        .ConfigureAwait(false);
+                }
+                if (compose)
                     return await FetchRgbCompositeTileAsync(tileInfo, level, coordinate, ct).ConfigureAwait(false);
 
                 return await FetchSingleTileAsync(tileInfo, level, coordinate, ct).ConfigureAwait(false);
@@ -979,11 +986,8 @@ namespace BioGTK
                 return false;
 
             var pixelFormat = bioImage.Resolutions[0].PixelFormat;
-            // OME-Zarr represents 16-bit RGB as three independent C planes even
-            // though BioImage exposes it as one logical Format48bppRgb channel.
-            // Compose those planes here; BioLib's ordinary packed-RGB path is for
-            // interleaved data and otherwise returns only one of the three planes.
-            if (bioImage.IsZarrSource && pixelFormat == PixelFormat.Format48bppRgb)
+            if (PackedZarrRgb.IsPacked(bioImage) ||
+                (bioImage.IsZarrSource && pixelFormat == PixelFormat.Format48bppRgb))
                 return true;
 
             if (bioImage.Channels.Count <= 1)
@@ -1002,7 +1006,7 @@ namespace BioGTK
             bool planarRgb16 = bioImage.IsZarrSource &&
                 bioImage.Resolutions.Count > 0 &&
                 bioImage.Resolutions[0].PixelFormat == PixelFormat.Format48bppRgb;
-            int channelCount = planarRgb16 ? 3 : Math.Max(1, bioImage.Channels.Count);
+            int channelCount = planarRgb16 ? PackedZarrRgb.SamplesPerChannel : Math.Max(1, bioImage.Channels.Count);
             int redIndex = Math.Clamp(bioImage.rgbChannels[0], 0, channelCount - 1);
             int greenIndex = Math.Clamp(bioImage.rgbChannels[1], 0, channelCount - 1);
             int blueIndex = Math.Clamp(bioImage.rgbChannels[2], 0, channelCount - 1);

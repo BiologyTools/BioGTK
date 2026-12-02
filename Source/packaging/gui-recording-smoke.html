@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BioGTK GUI recording check</title>
+<style>
+  body { margin: 24px auto; padding: 0 16px; max-width: 760px; font: 16px system-ui, sans-serif; color: CanvasText; background: Canvas; }
+  h1 { font-size: 1.5rem; }
+  h2 { font-size: 1.1rem; }
+  #panes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .pane { padding: 12px; border: 1px solid GrayText; border-radius: 6px; }
+  .pane[data-target] { border-color: Highlight; }
+  #panes.replay .pane[data-target] { grid-column: 2; grid-row: 1; }
+  #panes.replay .pane:not([data-target]) { grid-column: 1; grid-row: 1; }
+  input, button { font: inherit; }
+  .pane input, .pane button { box-sizing: border-box; display: block; width: 100%; margin: 6px 0 12px; padding: 8px; }
+  .drag { cursor: grab; touch-action: none; user-select: none; }
+  .scroll { height: 85px; overflow-y: auto; border: 1px solid GrayText; }
+  .scroll > p { margin: 0; padding: 6px; border-bottom: 1px solid GrayText; }
+  #status { display: block; min-height: 3em; margin: 16px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>BioGTK GUI recording check</h1>
+  <ol>
+    <li>Start recording in BioGTK. In the test controls, click the text field and type <kbd>gtk</kbd>, drag across the drag area, and scroll down a short distance inside the list. Wait for <strong>Capture passed</strong>.</li>
+    <li>Stop and save in BioGTK. Choose <strong>Prepare replay</strong> here, keep this window visible, and play the saved recording in BioGTK.</li>
+  </ol>
+  <div id="panes">
+    <section class="pane" data-target aria-labelledby="target-heading">
+      <h2 id="target-heading">Test controls</h2>
+      <label>Recorded text<input type="text" autocomplete="off" spellcheck="false"></label>
+      <button class="drag" type="button">Recorded drag area</button>
+      <div class="scroll" tabindex="0" role="region" aria-label="Recorded scroll list"></div>
+    </section>
+    <section class="pane" aria-labelledby="decoy-heading">
+      <h2 id="decoy-heading">Decoy controls</h2>
+      <label>Decoy text<input type="text" autocomplete="off" spellcheck="false"></label>
+      <button class="drag" type="button">Decoy drag area</button>
+      <div class="scroll" tabindex="0" role="region" aria-label="Decoy scroll list"></div>
+    </section>
+  </div>
+  <output id="status" aria-live="polite"></output>
+  <button id="prepare" type="button" disabled>Prepare replay</button>
+  <button id="reset" type="button">Reset test</button>
+</main>
+<script>
+  const panes = document.querySelector('#panes');
+  const target = panes.querySelector('[data-target]');
+  const decoy = panes.querySelector('.pane:not([data-target])');
+  const targetList = target.querySelector('.scroll');
+  const prepare = document.querySelector('#prepare');
+  const status = document.querySelector('#status');
+  const minCaptureScroll = 16;
+  const maxCaptureScroll = 180;
+  let clicked = false;
+  let dragged = false;
+  let decoyUsed = false;
+  let capturedScroll = null;
+  let scrollTimer = 0;
+
+  function update() {
+    const distance = targetList.scrollTop;
+    const replay = capturedScroll !== null;
+    const scrollMatches = replay
+      ? Math.abs(distance - capturedScroll) <= Math.max(8, capturedScroll * 0.25)
+      : distance >= minCaptureScroll && distance <= maxCaptureScroll;
+    const checks = [
+      ['click', clicked],
+      ['typing', target.querySelector('input').value === 'gtk'],
+      ['drag', dragged],
+      ['scroll', !scrollTimer && scrollMatches],
+    ];
+    const missing = checks.filter(([, passed]) => !passed).map(([action]) => action);
+    prepare.disabled = replay || decoyUsed || missing.length > 0;
+    if (decoyUsed) {
+      status.textContent = 'Input reached the decoy controls. Reset the test and try again.';
+    } else if (!replay && !scrollTimer && distance > maxCaptureScroll) {
+      status.textContent = 'The capture scrolled too far to compare. Reset the test and use a shorter scroll.';
+    } else if (replay && !scrollTimer && distance > 0 && !scrollMatches) {
+      status.textContent = `Replay scrolled ${Math.round(distance)} px. Capture scrolled ${Math.round(capturedScroll)} px.`;
+    } else if (missing.length > 0) {
+      status.textContent = (replay ? 'Waiting for replay' : 'Waiting for recording') + ' — ' + missing.join(', ');
+    } else {
+      status.textContent = replay ? 'Replay passed.' : 'Capture passed. Stop and save in BioGTK, then prepare replay.';
+    }
+  }
+
+  function reset(scroll = null) {
+    clicked = dragged = decoyUsed = false;
+    capturedScroll = scroll;
+    clearTimeout(scrollTimer);
+    scrollTimer = 0;
+    panes.classList.toggle('replay', capturedScroll !== null);
+    for (const pane of [target, decoy]) {
+      pane.querySelector('input').value = '';
+      pane.querySelector('.scroll').scrollTop = 0;
+    }
+    update();
+  }
+
+  for (const pane of [target, decoy]) {
+    const scroll = pane.querySelector('.scroll');
+    for (let i = 1; i <= 20; i++) {
+      const row = document.createElement('p');
+      row.textContent = 'Row ' + i;
+      scroll.append(row);
+    }
+    pane.querySelector('input').addEventListener('pointerdown', () => {
+      if (pane === target) clicked = true;
+      else decoyUsed = true;
+      update();
+    });
+    pane.querySelector('input').addEventListener('input', () => {
+      if (pane === decoy) decoyUsed = true;
+      update();
+    });
+    scroll.addEventListener('scroll', () => {
+      if (pane === target) {
+        clearTimeout(scrollTimer);
+        scrollTimer = setTimeout(() => {
+          scrollTimer = 0;
+          update();
+        }, 300);
+      } else if (scroll.scrollTop > 8) {
+        decoyUsed = true;
+      }
+      update();
+    });
+
+    const drag = pane.querySelector('.drag');
+    let start = null;
+    drag.addEventListener('pointerdown', event => {
+      start = [event.clientX, event.clientY];
+      drag.setPointerCapture(event.pointerId);
+      if (pane === decoy) decoyUsed = true;
+      update();
+    });
+    drag.addEventListener('pointerup', event => {
+      if (pane === target && start && Math.hypot(event.clientX - start[0], event.clientY - start[1]) >= 20)
+        dragged = true;
+      start = null;
+      update();
+    });
+    drag.addEventListener('pointercancel', () => { start = null; });
+  }
+  prepare.addEventListener('click', () => reset(targetList.scrollTop));
+  document.querySelector('#reset').addEventListener('click', () => reset());
+  update();
+</script>
+</body>
+</html>

@@ -1288,6 +1288,7 @@ namespace BioGTK
                 return;
 
             _viewerCleanupDone = true;
+            StopTimePlayback();
 
             _tileFetchCancellation?.Cancel();
             _tileFetchCancellation?.Dispose();
@@ -1846,8 +1847,9 @@ namespace BioGTK
             (int R, int G, int B)? rgbChannels = null;
             if (Mode == ViewMode.RGBImage && SlideRenderer.CanComposeRgbTile(image))
             {
-                int lastChannel = image.IsZarrSource && image.Resolutions[0].PixelFormat == AForge.PixelFormat.Format48bppRgb
-                    ? 2 : image.Channels.Count - 1;
+                bool planarRgb = PackedZarrRgb.IsPacked(image) ||
+                    (image.IsZarrSource && image.Resolutions[0].PixelFormat == AForge.PixelFormat.Format48bppRgb);
+                int lastChannel = planarRgb ? PackedZarrRgb.SamplesPerChannel - 1 : image.Channels.Count - 1;
                 rgbChannels = (Math.Clamp(image.rgbChannels[0], 0, lastChannel),
                     Math.Clamp(image.rgbChannels[1], 0, lastChannel),
                     Math.Clamp(image.rgbChannels[2], 0, lastChannel));
@@ -1976,7 +1978,15 @@ namespace BioGTK
 
                 try
                 {
-                    if (image.IsZarrSource && image.levels?.Count > lev &&
+                    if (PackedZarrRgb.IsPacked(image))
+                    {
+                        byte[] pixels = await PackedZarrRgb.ReadRegionAsync(image, lev, coordinate, state.RgbChannels,
+                            0, 0, srcW, srcH, srcW, srcH, ct).ConfigureAwait(false);
+                        if (pixels != null)
+                            return (CreatePreviewBitmap(srcW, srcH, pixels), srcW, srcH);
+                        ct.ThrowIfCancellationRequested();
+                    }
+                    else if (image.IsZarrSource && image.levels?.Count > lev &&
                         res.PixelFormat is AForge.PixelFormat.Format16bppGrayScale or AForge.PixelFormat.Format48bppRgb)
                     {
                         var preview = await FetchZarrOverviewAsync(state, image.levels[lev], srcW, srcH, ct)
@@ -2429,11 +2439,11 @@ namespace BioGTK
             draw.ButtonPressEvent += Draw_ButtonPressEvent;
             fill.ButtonPressEvent += Fill_ButtonPressEvent;
 
-            play.ButtonPressEvent += Play_ButtonPressEvent;
-            stop.ButtonPressEvent += Stop_ButtonPressEvent;
+            play.Activated += Play_Activated;
+            stop.Activated += Stop_Activated;
             playSpeed.ButtonPressEvent += PlaySpeed_ButtonPressEvent;
             setValueRange.ButtonPressEvent += SetValueRange_ButtonPressEvent;
-            loop.ButtonPressEvent += Loop_ButtonPressEvent;
+            loop.Activated += Loop_Activated;
 
             zBar.ButtonPressEvent += ZBar_ButtonPressEvent;
             tBar.ButtonPressEvent += TBar_ButtonPressEvent;
@@ -2586,6 +2596,7 @@ namespace BioGTK
         private void ImageView_Destroyed(object o, EventArgs args)
         {
             _destroyRequested = true;
+            StopTimePlayback();
             lock (openViewers)
                 openViewers.Remove(this);
 
@@ -2614,10 +2625,10 @@ namespace BioGTK
         int bar = 0;
         System.Threading.Thread threadZ = null;
         System.Threading.Thread threadC = null;
-        System.Threading.Thread threadT = null;
+        private uint timePlaybackTimer;
+        private BioImage timePlaybackImage;
         static bool playZ = false;
         static bool playC = false;
-        static bool playT = false;
         static bool loopZ = true;
         static bool loopC = true;
         static bool loopT = true;
@@ -2688,35 +2699,75 @@ namespace BioGTK
                 System.Threading.Thread.Sleep(waitc);
             } while (playC);
         }
-        /// This function is called when the user clicks the play button. It will play the movie in the
-        /// T dimension, and will loop if the user has selected the loop option.
-        /// 
-        /// @return The method is returning a string.
-        private static void PlayT()
+        internal static int GetTimePlaybackEnd(BioImage image)
         {
-            do
-            {
-                ZCT coord = App.viewer.GetCoordinate();
-                Application.Invoke(delegate
-                {
-                    App.viewer.SetCoordinateInternal(coord.Z, coord.C, coord.T + 1);
-                });
-                if (coord.T == endt)
-                {
-                    if (loopT)
-                    {
-                        //Update view on main UI thread
-                        Application.Invoke(delegate
-                        {
-                            App.viewer.SetCoordinateInternal(coord.Z, coord.C, startt);
-                        });
-                    }
-                    else
-                        return;
-                }
-                System.Threading.Thread.Sleep(waitt);
-            } while (playT);
+            int last = Math.Max(0, image.SizeT - 1);
+            return endt > 0 ? Math.Min(endt, last) : last;
         }
+
+        private void StartTimePlayback()
+        {
+            if (_destroyRequested || timePlaybackImage != null || !ReferenceEquals(App.viewer, this) ||
+                SelectedImage is not { SizeT: > 1 } image)
+                return;
+
+            int last = GetTimePlaybackEnd(image);
+            int first = Math.Clamp(startt, 0, last);
+            ZCT coordinate = image.Coordinate;
+            timePlaybackImage = image;
+            if (coordinate.T < first || coordinate.T > last || (coordinate.T == last && !loopT))
+                SetCoordinateInternal(coordinate.Z, coordinate.C, first);
+
+            if (timePlaybackImage != null && first < last)
+                QueueTimePlayback();
+            else
+                timePlaybackImage = null;
+        }
+
+        private void QueueTimePlayback()
+        {
+            timePlaybackTimer = GLib.Timeout.Add((uint)Math.Max(1, waitt), AdvanceTimePlayback);
+        }
+
+        private bool AdvanceTimePlayback()
+        {
+            timePlaybackTimer = 0;
+            BioImage image = timePlaybackImage;
+            if (image == null || _destroyRequested || !ReferenceEquals(App.viewer, this) ||
+                !ReferenceEquals(image, SelectedImage))
+            {
+                timePlaybackImage = null;
+                return false;
+            }
+
+            int last = GetTimePlaybackEnd(image);
+            int first = Math.Clamp(startt, 0, last);
+            ZCT coordinate = image.Coordinate;
+            if (first < last && (coordinate.T < last || loopT))
+            {
+                int next = coordinate.T < first || coordinate.T >= last ? first : coordinate.T + 1;
+                SetCoordinateInternal(coordinate.Z, coordinate.C, next);
+                if (timePlaybackImage != null && (loopT || next < last))
+                {
+                    QueueTimePlayback();
+                    return false;
+                }
+            }
+
+            timePlaybackImage = null;
+            return false;
+        }
+
+        private void StopTimePlayback()
+        {
+            timePlaybackImage = null;
+            if (timePlaybackTimer != 0)
+            {
+                GLib.Source.Remove(timePlaybackTimer);
+                timePlaybackTimer = 0;
+            }
+        }
+
         /// If the user right clicks on the bar, the barMenu pops up
         /// 
         /// @param o The object that the event is being called from.
@@ -2754,29 +2805,14 @@ namespace BioGTK
         /// 
         /// @param o the object that the event is attached to
         /// @param ButtonPressEventArgs args
-        private void Loop_ButtonPressEvent(object o, ButtonPressEventArgs args)
+        private void Loop_Activated(object o, EventArgs args)
         {
             if (bar == 0)
-            {
-                if (loopZ)
-                    loopZ = false;
-                else
-                    loopZ = true;
-            }
+                loopZ = !loopZ;
             else if (bar == 1)
-            {
-                if (loopC)
-                    loopC = false;
-                else
-                    loopC = true;
-            }
+                loopT = !loopT;
             else if (bar == 2)
-            {
-                if (loopT)
-                    loopT = false;
-                else
-                    loopT = true;
-            }
+                loopC = !loopC;
         }
 
         /// It creates a new instance of the Play class, and then calls the Show() method on that
@@ -2800,33 +2836,14 @@ namespace BioGTK
             play.Show();
         }
 
-        /// If the bar is 0, then if playZ is true, set playZ to false, else set playZ to true.
-        /// 
-        /// @param o the object that the event is being called on
-        /// @param ButtonPressEventArgs args
-        private void Stop_ButtonPressEvent(object o, ButtonPressEventArgs args)
+        private void Stop_Activated(object o, EventArgs args)
         {
             if (bar == 0)
-            {
-                if (playZ)
-                    playZ = false;
-                else
-                    playZ = true;
-            }
+                playZ = false;
             else if (bar == 1)
-            {
-                if (playT)
-                    playT = false;
-                else
-                    playT = true;
-            }
+                StopTimePlayback();
             else if (bar == 2)
-            {
-                if (playC)
-                    playC = false;
-                else
-                    playC = true;
-            }
+                playC = false;
         }
 
         /// When the play button is pressed, the program checks which bar is selected and then starts a
@@ -2834,7 +2851,7 @@ namespace BioGTK
         /// 
         /// @param o the object that called the event
         /// @param ButtonPressEventArgs args
-        private void Play_ButtonPressEvent(object o, ButtonPressEventArgs args)
+        private void Play_Activated(object o, EventArgs args)
         {
             if (bar == 0)
             {
@@ -2846,11 +2863,7 @@ namespace BioGTK
             }
             else if (bar == 1)
             {
-                if (endt == 0)
-                    endt = SelectedImage.SizeT - 1;
-                playT = true;
-                threadT = new System.Threading.Thread(PlayT);
-                threadT.Start();
+                StartTimePlayback();
             }
             else if (bar == 2)
             {
@@ -3642,20 +3655,26 @@ namespace BioGTK
                     endz = Images[selectedIndex].SizeZ - 1;
                 if (endc == 0 || endc > Images[selectedIndex].SizeC - 1)
                     endc = Images[selectedIndex].SizeC - 1;
-                if (endt == 0 || endt > Images[selectedIndex].SizeT - 1)
-                    endt = Images[selectedIndex].SizeT - 1;
                 UpdateScrollBars();
                 var store = new ListStore(typeof(string));
-                for (int i = 0; i < SelectedImage.Channels.Count; i++)
+                bool packedZarr = PackedZarrRgb.IsPacked(SelectedImage);
+                if (packedZarr)
                 {
-                    store.AppendValues(GetChannelDisplayLabel(SelectedImage.Channels[i], i));
+                    store.AppendValues("Red");
+                    store.AppendValues("Green");
+                    store.AppendValues("Blue");
+                }
+                else
+                {
+                    for (int i = 0; i < SelectedImage.Channels.Count; i++)
+                        store.AppendValues(GetChannelDisplayLabel(SelectedImage.Channels[i], i));
                 }
                 rBox.Model = store;
                 gBox.Model = store;
                 bBox.Model = store;
                 if (SelectedImage.Channels.Count > 0)
                 {
-                    int lastChannel = SelectedImage.Channels.Count - 1;
+                    int lastChannel = packedZarr ? PackedZarrRgb.SamplesPerChannel - 1 : SelectedImage.Channels.Count - 1;
                     rBox.Active = Math.Clamp(SelectedImage.rgbChannels[0], 0, lastChannel);
                     gBox.Active = Math.Clamp(SelectedImage.rgbChannels[1], 0, lastChannel);
                     bBox.Active = Math.Clamp(SelectedImage.rgbChannels[2], 0, lastChannel);
@@ -3696,8 +3715,9 @@ namespace BioGTK
             if (image?.Channels == null || image.Channels.Count == 0)
                 return;
 
-            int expectedChannels = Math.Max(1, Math.Max(image.SizeC, image.RGBChannelCount));
-            if (image.Resolutions != null && image.Resolutions.Count > 0)
+            bool packedZarr = PackedZarrRgb.IsPacked(image);
+            int expectedChannels = packedZarr ? image.SizeC : Math.Max(1, Math.Max(image.SizeC, image.RGBChannelCount));
+            if (!packedZarr && image.Resolutions != null && image.Resolutions.Count > 0)
             {
                 var pixelFormat = image.Resolutions[0].PixelFormat;
                 if (pixelFormat == AForge.PixelFormat.Format24bppRgb ||
@@ -3728,19 +3748,20 @@ namespace BioGTK
                     image.Channels[i].Name = $"Channel {i + 1}";
             }
 
+            int lastDisplayChannel = packedZarr ? PackedZarrRgb.SamplesPerChannel - 1 : image.Channels.Count - 1;
             if (_initializedRgbChannelDefaults.Add(image) &&
                 image.rgbChannels[0] == 0 &&
                 image.rgbChannels[1] == 0 &&
                 image.rgbChannels[2] == 0)
             {
                 image.rgbChannels[0] = 0;
-                image.rgbChannels[1] = Math.Min(1, image.Channels.Count - 1);
-                image.rgbChannels[2] = Math.Min(2, image.Channels.Count - 1);
+                image.rgbChannels[1] = Math.Min(1, lastDisplayChannel);
+                image.rgbChannels[2] = Math.Min(2, lastDisplayChannel);
             }
 
-            image.rgbChannels[0] = Math.Clamp(image.rgbChannels[0], 0, image.Channels.Count - 1);
-            image.rgbChannels[1] = Math.Clamp(image.rgbChannels[1], 0, image.Channels.Count - 1);
-            image.rgbChannels[2] = Math.Clamp(image.rgbChannels[2], 0, image.Channels.Count - 1);
+            image.rgbChannels[0] = Math.Clamp(image.rgbChannels[0], 0, lastDisplayChannel);
+            image.rgbChannels[1] = Math.Clamp(image.rgbChannels[1], 0, lastDisplayChannel);
+            image.rgbChannels[2] = Math.Clamp(image.rgbChannels[2], 0, lastDisplayChannel);
         }
 
         /// When a menu item is clicked, find the image that matches the menu item's label, and go to

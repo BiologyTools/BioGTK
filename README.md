@@ -50,6 +50,16 @@ A .NET application & library for editing & annotating various microscopy image f
 -  Scripts saved in Scripts folder will be loaded into script runner.
 -  Use Script recorder to record program function calls and script runner to turn recorder text into working scripts. (See sample [scripts](https://github.com/BioMicroscopy/BioImage-Scripts)
 
+## Desktop GUI recordings
+
+1. Open **Run → GUI Recordings → Open GUI Recorder…** and choose **Record GUI**.
+2. Perform the mouse and keyboard actions you want to repeat. Choose **Stop GUI recording** or press **F12**, then choose **Save…** and name the recording.
+3. Select the recording under **Run → GUI Recordings** to play it. For a recording saved in a different folder, use **Open…** and **Play** in the recorder. Press **F12** to stop playback.
+
+On macOS, allow BioGTK under **System Settings → Privacy & Security → Accessibility** if prompted. [Apple’s Accessibility permissions guide](https://support.apple.com/en-ie/guide/mac-help/mh43185/27/mac/27)
+
+On Linux Wayland, place the pointer at the recording’s starting point during the countdown. Recording needs read access to the relevant devices in `/dev/input`, and replay needs write access to `/dev/uinput`. Pointer acceleration can change how far the pointer moves.
+
 ## Plugins
 - Save plugin DLL's into "StartupPath/Plugins"
 - Add plugins from Github repositories by clicking Update and add the url of the repository which you want to add.

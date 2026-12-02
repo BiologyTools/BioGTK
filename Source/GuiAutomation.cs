@@ -10,6 +10,10 @@ namespace BioGTK
 {
     public sealed class GuiAutomation
     {
+        internal const string MacAccessibilityAccessMessage =
+            "Allow BioGTK under System Settings → Privacy & Security → Accessibility, then try recording or replaying again.";
+
+        private static readonly TimeSpan TargetReadyTimeout = TimeSpan.FromSeconds(2);
         private static readonly object sync = new object();
         private static CancellationTokenSource? active;
         private readonly IGlobalHookProvider? hookProvider;
@@ -63,6 +67,7 @@ namespace BioGTK
             Task<GuiElementTarget?>? initialFocus = null;
             bool recordedInteraction = false;
             bool stopKeyPressed = false;
+            var heldKeys = new HashSet<ushort>();
             var heldButtons = new HashSet<ushort>();
             var draggedButtons = new HashSet<ushort>();
 
@@ -78,6 +83,12 @@ namespace BioGTK
                     input.Kind == GuiInputKind.Wheel ? Convert.ToInt32(input.Horizontal) : input.Button;
                 var nativeTime = waylandMotion?.TakeActionTime(input.Kind, detail, timestamp);
 
+                // A key or button can already be held when recording starts.
+                if (input.Kind == GuiInputKind.KeyDown)
+                    heldKeys.Add(input.Key);
+                else if (input.Kind == GuiInputKind.KeyUp && !heldKeys.Remove(input.Key))
+                    return;
+
                 if (dragging)
                     draggedButtons.UnionWith(heldButtons);
 
@@ -86,7 +97,8 @@ namespace BioGTK
                     heldButtons.Add(input.Button);
                 else if (input.Kind == GuiInputKind.MouseUp)
                 {
-                    heldButtons.Remove(input.Button);
+                    if (!heldButtons.Remove(input.Button))
+                        return;
                     capturePointerTarget = draggedButtons.Remove(input.Button);
                 }
 
@@ -102,7 +114,7 @@ namespace BioGTK
                         Stopwatch.GetElapsedTime(previous.Timestamp, timestamp) <= TimeSpan.FromMilliseconds(250))
                         target = previous.Target;
                     else
-                        target = Task.Run(() => CaptureTarget(input.X, input.Y, wheel));
+                        target = Task.Run(() => CaptureTarget(input.X, input.Y, wheel, input.Kind == GuiInputKind.MouseDown));
                 }
                 else if (input.Kind == GuiInputKind.KeyDown && !recordedInteraction)
                     target = initialFocus;
@@ -128,9 +140,15 @@ namespace BioGTK
                     LinuxBackend.X11 or LinuxBackend.Wayland => (short)Math.Round(e.Data.Rotation / 3d),
                     _ => e.Data.Rotation
                 };
+                bool pageScroll = e.Data.Type == MouseWheelScrollType.BlockScroll;
+                if (OperatingSystem.IsMacOS())
+                {
+                    rotation = GetMacScrollPixels(e.Data);
+                    pageScroll = false;
+                }
                 Capture(e, new GuiInput(GuiInputKind.Wheel, 0, e.Data.X, e.Data.Y, Scroll: rotation,
                     Horizontal: e.Data.Direction == MouseWheelScrollDirection.Horizontal, HasPointerPosition: hasPointerPosition,
-                    PageScroll: e.Data.Type == MouseWheelScrollType.BlockScroll));
+                    PageScroll: pageScroll));
             };
             hook.KeyPressed += (_, e) =>
             {
@@ -173,13 +191,19 @@ namespace BioGTK
             await running.ConfigureAwait(false);
             StopMotion();
             long motionCutoff = Math.Min(Interlocked.Read(ref motionStoppedAt), nativeStopKeyAt);
+            waylandMotion?.Read(motionStartedAt, motionCutoff);
 
             if (getStopPress?.Invoke() is { } stopPress)
             {
-                int press = events.FindLastIndex(entry =>
-                    entry.Input is { Kind: GuiInputKind.MouseDown, Button: (ushort)MouseButton.Button1 } input &&
-                    Stopwatch.GetElapsedTime(entry.Timestamp, stopPress.Timestamp).Duration() <= TimeSpan.FromMilliseconds(250) &&
-                    (!input.HasPointerPosition || stopPress.Contains(input.X, input.Y)));
+                WaylandPointerMotion.EventTime? waylandStop = null;
+                if (waylandMotion is { IsHealthy: true, LastLeftButtonPress: { } latest } && stopPress.IsNear(latest.Timestamp))
+                {
+                    // The compositor can deliver Stop before the hook captures it.
+                    waylandStop = latest;
+                    motionCutoff = Math.Min(motionCutoff, latest.Timestamp);
+                }
+
+                int press = events.FindLastIndex(entry => stopPress.Matches(entry.Input, entry.Timestamp, entry.NativeTime, waylandStop));
                 // A fast click can reach the native hook in full before GTK dispatches its press event.
                 if (press >= 0)
                 {
@@ -188,7 +212,6 @@ namespace BioGTK
                 }
             }
 
-            waylandMotion?.Read(motionStartedAt, motionCutoff);
             var timeline = events.Select(entry => (entry.Input, entry.Target, entry.Timestamp, Sequence: long.MaxValue));
             if (waylandMotion is { IsHealthy: true } && waylandMotion.Samples.Any(sample => sample.Time.Timestamp < motionCutoff))
             {
@@ -215,6 +238,21 @@ namespace BioGTK
 
         internal sealed record StopPress(long Timestamp, int X, int Y, int Width, int Height, int Scale)
         {
+            internal bool Matches(GuiInput input, long observedAt, WaylandPointerMotion.EventTime? nativeTime,
+                WaylandPointerMotion.EventTime? waylandStop)
+            {
+                if (input is not { Kind: GuiInputKind.MouseDown, Button: (ushort)MouseButton.Button1 } || !IsNear(observedAt))
+                    return false;
+                if (input.HasPointerPosition)
+                    return Contains(input.X, input.Y);
+                if (waylandStop is not { } stop)
+                    return true;
+                return nativeTime is { } time ? time == stop : observedAt >= stop.Timestamp;
+            }
+
+            internal bool IsNear(long observedAt) =>
+                Stopwatch.GetElapsedTime(observedAt, Timestamp).Duration() <= TimeSpan.FromMilliseconds(250);
+
             internal bool Contains(short x, short y) => InBounds(x, y, 1) || InBounds(x, y, Scale);
 
             private bool InBounds(short x, short y, int scale) =>
@@ -263,6 +301,11 @@ namespace BioGTK
                     for (int i = 0; i < recording.Events.Count; i++)
                     {
                         var input = recording.Events[i];
+                        // Earlier recordings may include releases for presses that were never captured.
+                        if ((input.Kind == GuiInputKind.KeyUp && !keys.Contains((KeyCode)input.Key)) ||
+                            (input.Kind == GuiInputKind.MouseUp && !buttons.Contains((MouseButton)input.Button)))
+                            continue;
+
                         long remaining = input.Milliseconds - (clock.ElapsedMilliseconds - lookupMilliseconds);
                         while (remaining > 0)
                         {
@@ -276,15 +319,17 @@ namespace BioGTK
                             {
                                 // Accessibility providers may need to call the app's own GTK thread.
                                 long lookupStart = clock.ElapsedMilliseconds;
-                                if (input.Kind == GuiInputKind.KeyDown)
-                                    await Task.Run(() => RestoreFocus(target), token).ConfigureAwait(false);
-                                else
+                                await WaitForTargetAsync(() =>
                                 {
-                                    var point = await Task.Run(() => ResolveTarget(target, input.Kind == GuiInputKind.Wheel), token)
-                                        .ConfigureAwait(false);
-                                    offsetX = point.X - input.X;
-                                    offsetY = point.Y - input.Y;
-                                }
+                                    if (input.Kind == GuiInputKind.KeyDown)
+                                        RestoreFocus(target);
+                                    else
+                                    {
+                                        var point = ResolveTarget(target, input.Kind == GuiInputKind.Wheel);
+                                        offsetX = point.X - input.X;
+                                        offsetY = point.Y - input.Y;
+                                    }
+                                }, token).ConfigureAwait(false);
                                 lookupMilliseconds += clock.ElapsedMilliseconds - lookupStart;
                                 token.ThrowIfCancellationRequested();
                             }
@@ -310,6 +355,23 @@ namespace BioGTK
                 }
                 return true;
             }, promptUserIfDisabled: promptUserIfDisabled).ConfigureAwait(false);
+        }
+
+        private static async Task WaitForTargetAsync(Action resolve, CancellationToken token)
+        {
+            var elapsed = Stopwatch.StartNew();
+            while (true)
+            {
+                try
+                {
+                    await Task.Run(resolve, token).ConfigureAwait(false);
+                    return;
+                }
+                catch (GuiTargetNotReadyException) when (elapsed.Elapsed < TargetReadyTimeout)
+                {
+                    await Task.Delay(50, token).ConfigureAwait(false);
+                }
+            }
         }
 
         private static bool CanResolveTarget(GuiElementBackend backend, GuiInputKind kind) => backend switch
@@ -351,14 +413,14 @@ namespace BioGTK
                 throw new PlatformNotSupportedException($"{BackendName(target.Backend)} focus is unavailable on this system.");
         }
 
-        private static GuiElementTarget? CaptureTarget(short x, short y, bool wheel)
+        private static GuiElementTarget? CaptureTarget(short x, short y, bool wheel, bool retryNewWindow)
         {
             if (OperatingSystem.IsWindows())
                 return WindowsGuiElements.Capture(x, y, wheel);
             if (OperatingSystem.IsMacOS())
                 return MacGuiElements.Capture(x, y, wheel);
             if (OperatingSystem.IsLinux() && LinuxGuiElements.HasX11Display)
-                return LinuxGuiElements.Capture(x, y, wheel);
+                return LinuxGuiElements.Capture(x, y, wheel, retryNewWindow);
             return null;
         }
 
@@ -379,12 +441,17 @@ namespace BioGTK
 
         private static bool UsesLibinput(LinuxBackend backend) => backend is LinuxBackend.X11 or LinuxBackend.Wayland;
 
+        internal static short GetMacScrollPixels(MouseWheelEventData wheel)
+        {
+            // SharpHook 8.0.3 encodes trackpad pixels multiplied by the source's pixels per line.
+            // For a wheel mouse it encodes fixed-point lines times pixels per line and an extra factor of 100.
+            double scale = wheel.Type == MouseWheelScrollType.BlockScroll ? Math.Max(1, (int)wheel.Delta) : 100d;
+            return (short)Math.Round(wheel.Rotation / scale, MidpointRounding.AwayFromZero);
+        }
+
         private async Task<T> WithHookAsync<T>(Func<SimpleGlobalHook, Func<Task>, CancellationToken, Task<T>> operation,
             CancellationToken stopToken = default, bool promptUserIfDisabled = false)
         {
-            if (OperatingSystem.IsMacOS() && hookProvider == null)
-                MacGuiElements.EnsureAccess(promptUserIfDisabled);
-
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
             lock (sync)
             {
@@ -395,6 +462,9 @@ namespace BioGTK
 
             try
             {
+                if (OperatingSystem.IsMacOS() && hookProvider == null)
+                    MacGuiElements.EnsureAccess(promptUserIfDisabled);
+
                 if (OperatingSystem.IsLinux() && hookProvider == null)
                 {
                     var provider = UioHookProvider.Instance;
@@ -421,7 +491,6 @@ namespace BioGTK
                     if (e.Data.KeyCode == KeyCode.VcF12)
                         e.SuppressEvent = true;
                 };
-                hook.HookDisabled += (_, _) => RequestStop();
                 void RequestStop() => ThreadPool.QueueUserWorkItem(_ =>
                 {
                     lock (sync)
@@ -430,18 +499,28 @@ namespace BioGTK
                 });
 
                 Task? running = null;
+                Task Run()
+                {
+                    var started = hook.RunAsync(GlobalHookType.All, true);
+                    running = started;
+                    _ = started.ContinueWith(_ => RequestStop(), CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                    return started;
+                }
+
                 try
                 {
-                    return await operation(hook, () => running = hook.RunAsync(GlobalHookType.All, true), lifetime.Token)
-                        .ConfigureAwait(false);
+                    return await operation(hook, Run, lifetime.Token).ConfigureAwait(false);
                 }
                 finally
                 {
                     try
                     {
-                        if (running is { IsCompleted: false })
+                        if (running != null)
                         {
-                            hook.Stop();
+                            if (!running.IsCompleted)
+                                hook.Stop();
+                            // Replay may observe cancellation before it observes the native failure.
                             await running.ConfigureAwait(false);
                         }
                     }
@@ -452,6 +531,10 @@ namespace BioGTK
                             await providerLifetime.Detached.ConfigureAwait(false);
                     }
                 }
+            }
+            catch (HookException ex) when (GetMacInputError(ex.Result) is { } detail)
+            {
+                throw new InvalidOperationException(detail, ex);
             }
             catch (HookException ex) when (OperatingSystem.IsLinux() && hookProvider == null)
             {
@@ -554,7 +637,18 @@ namespace BioGTK
         private static void Check(UioHookResult result)
         {
             if (result != UioHookResult.Success)
-                throw new InvalidOperationException($"The desktop input backend returned {result}.");
+                throw new InvalidOperationException(GetMacInputError(result) ?? $"The desktop input backend returned {result}.");
         }
+
+        private static string? GetMacInputError(UioHookResult result) => result switch
+        {
+            UioHookResult.ErrorAxApiDisabled => MacAccessibilityAccessMessage,
+            UioHookResult.ErrorAxApiRevoked => "BioGTK lost Accessibility access. " + MacAccessibilityAccessMessage,
+            UioHookResult.ErrorCreateEventPort =>
+                "macOS could not start the desktop input hook. Open BioGTK from Finder in your desktop session and check its Accessibility access.",
+            _ => null
+        };
     }
+
+    internal sealed class GuiTargetNotReadyException(string message) : InvalidOperationException(message);
 }

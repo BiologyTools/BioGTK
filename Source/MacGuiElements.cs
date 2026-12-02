@@ -23,7 +23,7 @@ namespace BioGTK
             if (AXIsProcessTrusted() != 0 || (promptUserIfDisabled && UioHookProvider.Instance.IsAxApiEnabled(true)))
                 return;
 
-            throw new InvalidOperationException("Allow BioGTK under System Settings → Privacy & Security → Accessibility, then try recording or replaying again.");
+            throw new InvalidOperationException(GuiAutomation.MacAccessibilityAccessMessage);
         }
 
         internal static GuiElementTarget? Capture(short x, short y, bool wheel = false)
@@ -144,7 +144,7 @@ namespace BioGTK
             using var scope = FindScope(target, path[0]);
             using var element = FollowPath(scope, target, path);
             if (!TryGetBounds(element, out var bounds))
-                throw new InvalidOperationException($"The recorded control “{target.Name}” has no visible bounds.");
+                throw new GuiTargetNotReadyException($"The recorded control “{target.Name}” has no visible bounds.");
 
             int x = checked(Round(bounds.Position.X) + target.OffsetX);
             int y = checked(Round(bounds.Position.Y) + target.OffsetY);
@@ -285,7 +285,7 @@ namespace BioGTK
                                 Consider(window);
                     }
                 }
-                return result ?? throw new InvalidOperationException($"The recorded window or menu “{target.WindowName}” was not found.");
+                return result ?? throw new GuiTargetNotReadyException($"The recorded window or menu “{target.WindowName}” was not found.");
             }
             catch
             {
@@ -331,7 +331,7 @@ namespace BioGTK
                         }
                     }
                     if (match == 0)
-                        throw new InvalidOperationException($"The recorded control “{target.Name}” in “{target.WindowName}” was not found.");
+                        throw new GuiTargetNotReadyException($"The recorded control “{target.Name}” in “{target.WindowName}” was not found.");
 
                     var retainedChild = Retain(match);
                     current.Dispose();

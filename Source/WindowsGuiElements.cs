@@ -14,11 +14,22 @@ namespace BioGTK
         private const int ControlTypeProperty = 30003;
         private const int ScrollPatternAvailableProperty = 30034;
         private const uint RootWindow = 2;
+        private const uint ExtendedFrameBounds = 9;
         private const int VirtualScreenLeft = 76;
         private const int VirtualScreenTop = 77;
 
         internal static (int X, int Y) GetVirtualScreenOrigin() =>
             (GetSystemMetrics(VirtualScreenLeft), GetSystemMetrics(VirtualScreenTop));
+
+        internal static (int X, int Y, int Width, int Height)? GetPhysicalWindowBounds(nint gdkWindow)
+        {
+            nint handle = gdk_win32_window_get_handle(gdkWindow);
+            if (handle == 0 || DwmGetWindowAttribute(handle, ExtendedFrameBounds, out var bounds, Marshal.SizeOf<tagRECT>()) != 0 ||
+                bounds.right <= bounds.left || bounds.bottom <= bounds.top)
+                return null;
+
+            return (bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top);
+        }
 
         internal static GuiElementTarget? Capture(short x, short y, bool wheel = false)
         {
@@ -119,6 +130,8 @@ namespace BioGTK
             var automation = (IUIAutomation)new CUIAutomation8();
             var match = FindRecordedElement(automation, target);
             var bounds = match.Element.CurrentBoundingRectangle;
+            if (bounds.right <= bounds.left || bounds.bottom <= bounds.top)
+                throw new GuiTargetNotReadyException($"The recorded control “{target.Name}” has no visible bounds.");
             var position = new tagPOINT
             {
                 x = checked(bounds.left + target.OffsetX),
@@ -188,11 +201,10 @@ namespace BioGTK
                 }
             }
 
-            if (matches.Count != 1)
-            {
-                string problem = matches.Count == 0 ? "was not found" : "matches more than one window";
-                throw new InvalidOperationException($"The recorded control “{target.Name}” in “{target.WindowName}” {problem}.");
-            }
+            if (matches.Count == 0)
+                throw new GuiTargetNotReadyException($"The recorded control “{target.Name}” in “{target.WindowName}” was not found.");
+            if (matches.Count > 1)
+                throw new InvalidOperationException($"The recorded control “{target.Name}” in “{target.WindowName}” matches more than one window.");
 
             return matches[0];
         }
@@ -234,6 +246,12 @@ namespace BioGTK
 
         [DllImport("user32.dll")]
         private static extern int GetSystemMetrics(int index);
+
+        [DllImport("libgdk-3-0.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern nint gdk_win32_window_get_handle(nint window);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(nint window, uint attribute, out tagRECT bounds, int size);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]

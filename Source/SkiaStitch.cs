@@ -371,11 +371,16 @@ namespace BioGTK
 
         private async Task<byte[]> FetchSlideTileAsync(TileInfo tileInfo, ZCT coordinate)
         {
-            if (!ShouldComposeRgbTile())
-                return _slideSource.GetTile(tileInfo, coordinate);
-
             var bioImage = _slideSource?.Image?.BioImage;
-            if (bioImage == null)
+            if (PackedZarrRgb.IsPacked(bioImage))
+            {
+                var samples = App.viewer?.Mode == ImageView.ViewMode.RGBImage
+                    ? PackedZarrRgb.GetDisplaySamples(bioImage) : ((int, int, int)?)null;
+                return await PackedZarrRgb.ReadSlideTileAsync(_slideSource, tileInfo, coordinate, samples, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+
+            if (!ShouldComposeRgbTile())
                 return _slideSource.GetTile(tileInfo, coordinate);
 
             int channelCount = Math.Max(1, bioImage.Channels.Count);
@@ -548,7 +553,7 @@ namespace BioGTK
             }
             else
             {
-                if (ShouldComposeRgbTile())
+                if (ShouldComposeRgbTile() || PackedZarrRgb.IsPacked(_slideSource?.Image?.BioImage))
                 {
                     TileInfo tf = new TileInfo { Index = request.Index, Extent = request.Extent };
                     return FetchSlideTileAsync(tf, request.Coordinate).Result;

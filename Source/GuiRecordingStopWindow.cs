@@ -31,12 +31,17 @@ namespace BioGTK
                 Move(area.X + Math.Max(0, area.Width - 172), area.Y + 12);
             }
 
-            var button = new Button("Stop GUI recording") { TooltipText = "Stop recording (F12)" };
+            var button = new Button("Stop GUI recording") { TooltipText = $"Press {GuiRecorderControls.StopShortcut} to stop recording." };
             button.ButtonPressEvent += StopPressed;
             button.ButtonReleaseEvent += StopReleased;
             button.GrabBrokenEvent += (_, _) => EndPress();
             button.Clicked += (_, _) => stop.Cancel();
-            DeleteEvent += (_, args) => { args.RetVal = true; stop.Cancel(); };
+            DeleteEvent += (_, args) =>
+            {
+                args.RetVal = true;
+                EndPress();
+                stop.Cancel();
+            };
             Add(button);
         }
 
@@ -50,25 +55,35 @@ namespace BioGTK
                 return;
 
             pressHeld = true;
-            long timestamp = Stopwatch.GetTimestamp();
-            Window.GetOrigin(out int x, out int y);
-            var size = Allocation;
-            int width = size.Width;
-            int height = size.Height;
-            int scale = ScaleFactor;
-            if (OperatingSystem.IsWindows())
-            {
-                // GDK uses the virtual desktop origin and logical units for its Windows event coordinates.
-                var origin = WindowsGuiElements.GetVirtualScreenOrigin();
-                x = x * scale + origin.X;
-                y = y * scale + origin.Y;
-                width *= scale;
-                height *= scale;
-                scale = 1;
-            }
-            pointerPress = new GuiAutomation.StopPress(timestamp, x, y, width, height, scale);
+            pointerPress = ReadStopPress(Stopwatch.GetTimestamp());
             stop.Cancel();
         }
+
+        private GuiAutomation.StopPress ReadStopPress(long timestamp)
+        {
+            if (OperatingSystem.IsWindows() && WindowsGuiElements.GetPhysicalWindowBounds(Window.Handle) is { } native)
+                return new GuiAutomation.StopPress(timestamp, native.X, native.Y, native.Width, native.Height, 1);
+
+            Window.GetOrigin(out int x, out int y);
+            var size = Allocation;
+            int scale = ScaleFactor;
+            if (OperatingSystem.IsMacOS() && Gdk.Display.Default?.PrimaryMonitor is { } primary)
+                return FromQuartzBounds(timestamp, new Gdk.Rectangle(x, y, size.Width, size.Height), primary.Geometry);
+
+            if (OperatingSystem.IsWindows())
+            {
+                // Convert the GDK coordinates if Windows cannot report the physical window bounds.
+                var origin = WindowsGuiElements.GetVirtualScreenOrigin();
+                return new GuiAutomation.StopPress(timestamp, x * scale + origin.X, y * scale + origin.Y,
+                    size.Width * scale, size.Height * scale, 1);
+            }
+
+            return new GuiAutomation.StopPress(timestamp, x, y, size.Width, size.Height, scale);
+        }
+
+        // GDK's root covers every display. Quartz mouse events use points relative to the primary display.
+        internal static GuiAutomation.StopPress FromQuartzBounds(long timestamp, Gdk.Rectangle bounds, Gdk.Rectangle primary) =>
+            new(timestamp, bounds.X - primary.X, bounds.Y - primary.Y, bounds.Width, bounds.Height, 1);
 
         [GLib.ConnectBefore]
         private void StopReleased(object sender, ButtonReleaseEventArgs args)

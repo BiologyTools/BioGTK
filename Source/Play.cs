@@ -63,6 +63,7 @@ namespace BioGTK
             endT.Adjustment.Upper = ImageView.SelectedImage.SizeT - 1;
             fpsZ.Adjustment.Upper = 60;
             fpsC.Adjustment.Upper = 60;
+            fpsT.Adjustment.Lower = 1;
             fpsT.Adjustment.Upper = 60;
             startZ.Adjustment.StepIncrement = 1;
             startC.Adjustment.StepIncrement = 1;
@@ -75,13 +76,16 @@ namespace BioGTK
             fpsT.Adjustment.StepIncrement = 1;
             fpsZ.Value = 1;
             fpsC.Value = 1;
-            fpsT.Value = 1;
+            fpsT.Value = Math.Clamp(1000d / Math.Max(1, ImageView.waitt), 1, 60);
             startZ.Value = ImageView.startz;
             startC.Value = ImageView.startc;
-            startT.Value = ImageView.startt;
+            startT.Value = Math.Clamp(ImageView.startt, 0, ImageView.GetTimePlaybackEnd(ImageView.SelectedImage));
             endZ.Value = ImageView.endz;
             endC.Value = ImageView.endc;
-            endT.Value = ImageView.endt;
+            endT.Value = ImageView.GetTimePlaybackEnd(ImageView.SelectedImage);
+            startT.ValueChanged += StartT_Changed;
+            endT.ValueChanged += EndT_Changed;
+            fpsT.ValueChanged += FpsT_Changed;
             App.ApplyStyles(this);
         }
 
@@ -94,13 +98,10 @@ namespace BioGTK
         {
             startZ.Changed += StartZ_Changed;
             startC.Changed += StartC_Changed;
-            startT.Changed += StartT_Changed;
             endZ.Changed += EndZ_Changed;
             endC.Changed += EndC_Changed;
-            endT.Changed += EndT_Changed;
             fpsZ.Changed += FpsZ_Changed;
             fpsC.Changed += FpsC_Changed;
-            fpsT.Changed += FpsT_Changed;
             this.FocusActivated += Play_FocusActivated;
         }
 
@@ -111,7 +112,7 @@ namespace BioGTK
 
         private void FpsT_Changed(object sender, EventArgs e)
         {
-            ImageView.waitt = (int)(1000 / fpsT.Value);   
+            ImageView.waitt = (int)(1000 / Math.Max(1, fpsT.Value));
         }
 
         private void FpsC_Changed(object sender, EventArgs e)

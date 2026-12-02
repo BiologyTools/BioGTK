@@ -44,6 +44,7 @@ namespace BioGTK
 
         internal List<(GuiInput Input, EventTime Time)> Samples { get; } = new();
         internal bool IsHealthy { get; private set; }
+        internal EventTime? LastLeftButtonPress { get; private set; }
 
         private WaylandPointerMotion()
         {
@@ -175,6 +176,8 @@ namespace BioGTK
                 {
                     var kind = libinput_event_pointer_get_button_state(pointer) == 1 ? GuiInputKind.MouseDown : GuiInputKind.MouseUp;
                     AddActionTime(kind, button - FirstButtonCode + 1, pointerTime);
+                    if (button == FirstButtonCode && kind == GuiInputKind.MouseDown)
+                        LastLeftButtonPress = pointerTime;
                 }
             }
             else

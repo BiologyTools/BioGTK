@@ -651,8 +651,7 @@ namespace BioGTK
             ML.ML.Initialize();
             ML.PixelClassifierMenu.AddTo(runMenu, this);
             RecordingMenu.AddTo(runMenu, this, "Recordings", App.Automation.Recordings.GetNames, App.Automation.RunSavedRecordingAsync);
-            RecordingMenu.AddTo(runMenu, this, "GUI Recordings", App.GuiAutomation.GetSavedRecordingNames,
-                RunGuiRecordingAsync, OpenRecorder);
+            RecordingMenu.AddGuiTo(runMenu, this);
             AIMenu.ShowAll();
             App.MoveToMain(this);
         }
@@ -1730,23 +1729,7 @@ namespace BioGTK
             App.viewer.SetCoordinate(z.Z, z.C, z.T);
         }
 
-        private void ScriptRecorderMenu_Activated(object o, EventArgs args)
-        {
-            OpenRecorder();
-        }
-
-        private static void OpenRecorder()
-        {
-            App.recorder.Show();
-            App.recorder.Present();
-        }
-
-        private async Task RunGuiRecordingAsync(string name)
-        {
-            var recording = App.GuiAutomation.LoadSavedRecording(name);
-            if (GuiRecorderControls.ConfirmPlayback(this, recording))
-                await App.GuiAutomation.ReplayAsync(recording, GuiRecorderControls.PlaybackDelay, promptUserIfDisabled: true);
-        }
+        private void ScriptRecorderMenu_Activated(object o, EventArgs args) => Recorder.ShowRecorder();
 
         /// It saves all the ROIs in the current image to a file
         /// 

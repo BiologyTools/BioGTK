@@ -3,6 +3,7 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <ApplicationIcon>$(BioGTKRoot)\Bio.ico</ApplicationIcon>
+    <ApplicationManifest>$(MSBuildThisFileDirectory)BioGTK.manifest</ApplicationManifest>
     <Version>$(BIOGTK_VERSION)</Version>
     <ErrorOnDuplicatePublishOutputFiles>false</ErrorOnDuplicatePublishOutputFiles>
   </PropertyGroup>

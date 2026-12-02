@@ -225,6 +225,9 @@ namespace BioGTK
             public Exception ex = null;
             public Thread thread;
             public ScriptType type = ScriptType.script;
+            private readonly object runLock = new object();
+            private bool running;
+
             /* Creating a new script object. */
             public Script(string file, string scriptStr)
             {
@@ -247,44 +250,66 @@ namespace BioGTK
             /// 
             /// The thread is started by calling the RunScript function. 
             /// @param Script The script you want to run.
-            public static void Run(Script rn)
+            public static void Run(Script rn) => rn.Start(register: false);
+
+            private void Start(bool register)
             {
-                Thread t = new Thread(() => RunScript(rn));
-                t.Start();
-            }
-            /// It runs a script in a separate thread
-            private static async void RunScript(Script rn)
-            {
-                rn.ex = null;
-                if (rn.type == ScriptType.imagej)
+                lock (runLock)
                 {
+                    if (running)
+                        return;
+                    if (register && !scripts.ContainsKey(name))
+                        scripts.Add(name, this);
+
+                    ex = null;
+                    done = false;
+                    string source = scriptString;
+                    bool isMacro = type == ScriptType.imagej;
+                    thread = new Thread(() => RunScript(source, isMacro));
+                    running = true;
                     try
                     {
-                        rn.done = false;
-                        await RunMacroAsync(ImageView.SelectedImage, rn.scriptString, "", false);
-                        rn.done = true;
+                        thread.Start();
                     }
-                    catch (Exception e)
+                    catch
                     {
-                        rn.ex = e;
-                        error = e.ToString();
+                        running = false;
+                        throw;
                     }
                 }
-                else
+            }
+
+            private async void RunScript(string source, bool isMacro)
+            {
+                Exception failure = null;
+                try
                 {
-                    try
+                    if (isMacro)
+                        await RunMacroAsync(ImageView.SelectedImage, source, "", false);
+                    else
                     {
-                        rn.done = false;
-                        rn.script = CSScript.Evaluator.LoadCode(rn.scriptString);
-                        rn.obj = rn.script.Load();
-                        rn.output = rn.obj.ToString();
-                        rn.done = true;
-                        
+                        script = GetScriptEvaluator().LoadCode(source);
+                        obj = script.Load();
+                        if (obj is Task pending)
+                        {
+                            // Keep the worker alive so the script list reports its actual thread state.
+                            pending.GetAwaiter().GetResult();
+                        }
+                        output = obj.ToString();
                     }
-                    catch (Exception e)
+                }
+                catch (Exception e)
+                {
+                    failure = e;
+                    error = isMacro ? e.ToString() : e.Message + Environment.NewLine + e.StackTrace;
+                }
+                finally
+                {
+                    lock (runLock)
                     {
-                        rn.ex = e;
-                        error = e.Message + Environment.NewLine + e.StackTrace;
+                        ex = failure;
+                        done = failure == null;
+                        running = false;
                     }
                 }
             }
@@ -318,7 +343,7 @@ namespace BioGTK
                             return true;
                         }
                     }";
-                    dynamic script = CSScript.Evaluator.LoadCode(loader);
+                    dynamic script = GetScriptEvaluator().LoadCode(loader);
                     return script.Load();
                 }
                 catch (Exception e)
@@ -329,14 +354,18 @@ namespace BioGTK
                     return e;
                 }
             }
-            /// It creates a new thread and starts it
-            public void Run()
+
+            private static IEvaluator GetScriptEvaluator()
             {
-                if (!scripts.ContainsKey(name))
-                    scripts.Add(name, this);
-                thread = new Thread(() => RunScript(this));
-                thread.Start();
+                var evaluator = CSScript.Evaluator;
+                // Roslyn can miss the core library when it is bundled with the executable.
+                if (evaluator is RoslynEvaluator && !string.IsNullOrEmpty(typeof(object).Assembly.Location))
+                    evaluator.ReferenceAssemblyOf<object>();
+                return evaluator;
             }
+
+            /// It creates a new thread and starts it
+            public void Run() => Start(register: true);
             /// It stops the thread
             public void Stop()
             {
