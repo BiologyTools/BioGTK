@@ -68,12 +68,15 @@ namespace BioGTK
         public void RemoveViewer(ImageView v)
         {
             viewers.Remove(v);
+            if (ReferenceEquals(v.OwnerTabs, this))
+                v.OwnerTabs = null;
             if (ReferenceEquals(App.viewer, v))
                 App.viewer = viewers.Count > 0 ? viewers[viewers.Count - 1] : null;
         }
         public void AddViewer(ImageView v)
         {
             viewers.Add(v);
+            v.OwnerTabs = this;
         }
 
         private static string GetSeriesDisplayName(string file, int series, int seriesCount)
@@ -382,7 +385,7 @@ namespace BioGTK
             ImageView view = ImageView.Create(im);
             view.RefreshZarrLabelOverlays(im, im.IsZarrSource ? im.SourceFile : file);
             if (!viewers.Contains(view))
-                viewers.Add(view);
+                AddViewer(view);
 
             Label dummy = new Gtk.Label(im.Filename);
             dummy.Text = im.Filename;
@@ -647,6 +650,9 @@ namespace BioGTK
             Plugins.Initialize();
             ML.ML.Initialize();
             ML.PixelClassifierMenu.AddTo(runMenu, this);
+            RecordingMenu.AddTo(runMenu, this, "Recordings", App.Automation.Recordings.GetNames, App.Automation.RunSavedRecordingAsync);
+            RecordingMenu.AddTo(runMenu, this, "GUI Recordings", App.GuiAutomation.GetSavedRecordingNames,
+                RunGuiRecordingAsync, OpenRecorder);
             AIMenu.ShowAll();
             App.MoveToMain(this);
         }
@@ -1174,10 +1180,10 @@ namespace BioGTK
             imagesToStack.ButtonPressEvent += imagesToStackClick;
             uploadImageMenu.ButtonPressEvent += UploadImageMenu_ButtonPressEvent;
 
-            rgbMenu.ButtonPressEvent += RgbMenu_ButtonPressEvent;
-            filteredMenu.ButtonPressEvent += FilteredMenu_ButtonPressEvent;
-            rawMenu.ButtonPressEvent += RawMenu_ButtonPressEvent;
-            emissionMenu.ButtonPressEvent += EmissionMenu_ButtonPressEvent;
+            rgbMenu.Toggled += (_, _) => ViewModeToggled(ImageView.ViewMode.RGBImage);
+            filteredMenu.Toggled += (_, _) => ViewModeToggled(ImageView.ViewMode.Filtered);
+            rawMenu.Toggled += (_, _) => ViewModeToggled(ImageView.ViewMode.Raw);
+            emissionMenu.Toggled += (_, _) => ViewModeToggled(ImageView.ViewMode.Emission);
 
             toolsMenu.ButtonPressEvent += toolsMenuClick;
             setToolMenu.ButtonPressEvent += setToolMenuClick;
@@ -1217,17 +1223,13 @@ namespace BioGTK
             functionsToolMenu.ButtonPressEvent += functionsToolMenuClick;
             consoleMenu.ButtonPressEvent += consoleMenuClick;
             scriptRunnerMenu.ButtonPressEvent += scriptRunnerMenuClick;
-            scriptRecorderMenu.ButtonPressEvent += ScriptRecorderMenu_ButtonPressEvent;
+            scriptRecorderMenu.Activated += ScriptRecorderMenu_Activated;
 
             aboutMenu.ButtonPressEvent += AboutClick;
 
             tabClose.ButtonPressEvent += TabClose_ButtonPressEvent;
             tabDuplicate.ButtonPressEvent += TabDuplicate_ButtonPressEvent;
             this.FocusInEvent += TabsView_FocusInEvent;
-            rgbMenu.ButtonPressEvent += RgbMenu_ButtonPressEvent;
-            filteredMenu.ButtonPressEvent += FilteredMenu_ButtonPressEvent;
-            rawMenu.ButtonPressEvent += RawMenu_ButtonPressEvent;
-            emissionMenu.ButtonPressEvent += EmissionMenu_ButtonPressEvent;
             tabsView.SwitchPage += TabsView_SwitchPage;
             tabsView.ButtonPressEvent += TabsView_ButtonPressEvent;
             this.WindowStateEvent += TabsView_WindowStateEvent;
@@ -1728,17 +1730,22 @@ namespace BioGTK
             App.viewer.SetCoordinate(z.Z, z.C, z.T);
         }
 
-        /// When the user clicks on the Script Recorder menu item, the Script Recorder window is shown
-        /// 
-        /// @param o The object that the event is being called on.
-        /// @param ButtonPressEventArgs
-        /// https://developer.gnome.org/gtk3/stable/GtkButton.html#GtkButton-clicked
-        private void ScriptRecorderMenu_ButtonPressEvent(object o, ButtonPressEventArgs args)
+        private void ScriptRecorderMenu_Activated(object o, EventArgs args)
         {
-            App.recorder = Recorder.Create();
+            OpenRecorder();
+        }
+
+        private static void OpenRecorder()
+        {
             App.recorder.Show();
             App.recorder.Present();
-            BioLib.Recorder.Record("App.viewer.Mode = ImageView.ViewMode.Filtered;");
+        }
+
+        private async Task RunGuiRecordingAsync(string name)
+        {
+            var recording = App.GuiAutomation.LoadSavedRecording(name);
+            if (GuiRecorderControls.ConfirmPlayback(this, recording))
+                await App.GuiAutomation.ReplayAsync(recording, GuiRecorderControls.PlaybackDelay);
         }
 
         /// It saves all the ROIs in the current image to a file
@@ -1837,81 +1844,66 @@ namespace BioGTK
         /// @param SwitchPageArgs 
         private void TabsView_SwitchPage(object o, SwitchPageArgs args)
         {
-            if(viewers.Count == 0) return;
-            viewers[(int)args.PageNum].Present();
-            App.viewer = viewers[(int)args.PageNum];
-            ImageView.SelectedImage = App.viewer.Images[0];
+            if (args.PageNum < viewers.Count)
+                PresentViewer(viewers[(int)args.PageNum]);
+        }
+
+        internal void SelectAutomationViewer(ImageView viewer)
+        {
+            int index = viewers.IndexOf(viewer);
+            if (index >= 0 && index < tabsView.NPages && tabsView.Page != index)
+                tabsView.Page = index;
+            else
+                PresentViewer(viewer);
+        }
+
+        private void PresentViewer(ImageView viewer)
+        {
+            if (viewer.Images.Count == 0)
+                return;
+
+            App.tabsView = this;
+            App.viewer = viewer;
+            viewer.Present();
+            UpdateViewModeMenu(viewer.Mode);
             App.roiManager?.UpdateAnnotationList();
         }
 
-        /// If the emission menu is active, then deactivate it. Otherwise, activate it
-        /// 
-        /// @param o The object that the event is being called on.
-        /// @param ButtonPressEventArgs The event that is triggered when a button is pressed.
-        private void EmissionMenu_ButtonPressEvent(object o, ButtonPressEventArgs args)
+        private bool updatingViewModeMenu;
+
+        private void ViewModeToggled(ImageView.ViewMode mode)
         {
-            if (emissionMenu.Active)
-                emissionMenu.Active = false;
+            if (updatingViewModeMenu)
+                return;
+            if (ImageView.SelectedImage == null)
+                UpdateViewModeMenu(null);
             else
-                emissionMenu.Active = true;
-            filteredMenu.Active = false;
-            rawMenu.Active = false;
-            rgbMenu.Active = false;
-            App.viewer.Mode = ImageView.ViewMode.Emission;
-            BioLib.Recorder.Record("App.viewer.Mode = ImageView.ViewMode.RGBImage;");
+                SetViewMode(mode);
         }
-        /// If the rawMenu is active, then set it to inactive. Otherwise, set it to active
-        /// 
-        /// @param o the object that the event is being called on
-        /// @param ButtonPressEventArgs
-        /// https://developer.gnome.org/gtkmm-tutorial/stable/sec-events-button.html.en
-        private void RawMenu_ButtonPressEvent(object o, ButtonPressEventArgs args)
+
+        internal void SetViewMode(ImageView.ViewMode mode)
         {
-            if (rawMenu.Active)
-                rawMenu.Active = false;
-            else
-                rawMenu.Active = true;
-            filteredMenu.Active = false;
-            rgbMenu.Active = false;
-            emissionMenu.Active = false;
-            App.viewer.Mode = ImageView.ViewMode.Raw;
-            BioLib.Recorder.Record("PlateTool.Create();");
+            App.viewer.Mode = mode;
+            UpdateViewModeMenu(mode);
+            BioLib.Recorder.Record($"App.viewer.Mode = ImageView.ViewMode.{mode};");
         }
-        /// If the filtered menu is active, then deactivate it. Otherwise, activate it. Deactivate all
-        /// other menus
-        /// 
-        /// @param o the object that the event is being called on
-        /// @param ButtonPressEventArgs
-        /// https://developer.gnome.org/gtk3/stable/GtkWidget.html#GtkWidget-button-press-event
-        private void FilteredMenu_ButtonPressEvent(object o, ButtonPressEventArgs args)
+
+        private void UpdateViewModeMenu(ImageView.ViewMode? mode)
         {
-            if (filteredMenu.Active)
-                filteredMenu.Active = false;
-            else
-                filteredMenu.Active = true;
-            rgbMenu.Active = false;
-            rawMenu.Active = false;
-            emissionMenu.Active = false;
-            App.viewer.Mode = ImageView.ViewMode.Filtered;
-            BioLib.Recorder.Record("App.viewer.Mode = ImageView.ViewMode.Filtered;");
+            updatingViewModeMenu = true;
+            try
+            {
+                rawMenu.Active = mode == ImageView.ViewMode.Raw;
+                filteredMenu.Active = mode == ImageView.ViewMode.Filtered;
+                rgbMenu.Active = mode == ImageView.ViewMode.RGBImage;
+                emissionMenu.Active = mode == ImageView.ViewMode.Emission;
+            }
+            finally
+            {
+                updatingViewModeMenu = false;
+            }
         }
-        /// If the rgbMenu is active, then set it to inactive. Otherwise, set it to active
-        /// 
-        /// @param o the object that the event is being called on
-        /// @param ButtonPressEventArgs
-        /// https://developer.gnome.org/gtk3/stable/GtkWidget.html#GtkWidget-button-press-event
-        private void RgbMenu_ButtonPressEvent(object o, ButtonPressEventArgs args)
-        {
-            if (rgbMenu.Active)
-                rgbMenu.Active = false;
-            else
-                rgbMenu.Active = true;
-            filteredMenu.Active = false;
-            rawMenu.Active = false;
-            emissionMenu.Active = false;
-            App.viewer.Mode = ImageView.ViewMode.RGBImage;
-            BioLib.Recorder.Record("App.viewer.Mode = ImageView.ViewMode.RGBImage;");
-        }
+
         /// <summary>
         /// Sets the current tab index.
         /// </summary>
@@ -1946,7 +1938,7 @@ namespace BioGTK
                 ImageView v = ImageView.Create(im);
                 Images.AddImage(im);
                 v.RefreshZarrLabelOverlays(im, im.IsZarrSource ? im.SourceFile : sourcePath ?? im.file);
-                viewers.Add(v);
+                AddViewer(v);
                 Label dummy = new Gtk.Label(System.IO.Path.GetDirectoryName(im.file.Replace("\\", "/")) + "/" + im.Filename);
                 dummy.Text = im.file.Replace("\\", "/") + "/" + im.Filename;
                 dummy.Visible = false;
@@ -1995,7 +1987,7 @@ namespace BioGTK
                 }
                 ImageView v = ImageView.Create(im);
                 Images.AddImage(im);
-                viewers.Add(v);
+                AddViewer(v);
                 v.RefreshZarrLabelOverlays(im, im.IsZarrSource ? im.SourceFile : sourcePath ?? im.file);
                     Label dummy = new Gtk.Label(System.IO.Path.GetDirectoryName(im.file.Replace("\\", "/")) + "/" + im.Filename);
                     dummy.Text = im.file.Replace("\\", "/") + "/" + im.Filename;

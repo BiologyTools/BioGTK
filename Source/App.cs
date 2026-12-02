@@ -38,6 +38,8 @@ namespace BioGTK
         public static Updater updater;
         private static int selectedIndex;
         public static Progress prog = Progress.Create("Loading","", "");
+        public static Automation Automation { get; } = GtkAutomation.Create();
+        public static GuiAutomation GuiAutomation { get; } = new GuiAutomation();
         static bool useGPU = true, useVips = false, useImageSharp = false;
         public static bool UseGPU
         {

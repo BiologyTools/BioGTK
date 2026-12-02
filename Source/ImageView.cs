@@ -28,7 +28,9 @@ namespace BioGTK
 
         /// <summary> Used to load in the glade file resource as a window. </summary>
         private Builder _builder;
+        private static readonly HashSet<ImageView> openViewers = new HashSet<ImageView>(ReferenceEqualityComparer.Instance);
         public List<BioImage> Images = new List<BioImage>();
+        internal TabsView OwnerTabs { get; set; }
         private bool _updatingCoordinate = false;
         private bool _maximizeOnFirstShow;
         //public List<SKImage> SKImages = new List<SKImage>();
@@ -39,8 +41,16 @@ namespace BioGTK
         /// </summary>
         public void SetCoordinate(int z, int c, int t)
         {
+            if (Images.Count == 0)
+                return;
+
+            App.viewer = this;
             if (SetCoordinateCore(z, c, t))
+            {
+                if (!_updatingGui && !_isApplyingGoToImage && SelectedImage is { } image)
+                    GtkAutomation.CaptureViewerAction(image, GtkAutomation.Coordinate, GtkAutomation.FormatCoordinate(image.Coordinate));
                 RecordCoordinateAction(z, c, t, isInternal: false);
+            }
         }
 
         /// <summary>
@@ -608,8 +618,16 @@ namespace BioGTK
             var imageViewObj = builder.GetObject("imageView");
             ImageView v = new ImageView(builder, imageViewObj.Handle, bm);
             v.Title = bm.Filename;
+            lock (openViewers)
+                openViewers.Add(v);
 
             return v;
+        }
+
+        internal static ImageView[] GetOpenViewers()
+        {
+            lock (openViewers)
+                return openViewers.ToArray();
         }
 
         /* The above code is a constructor for the ImageView class in C#. It takes in a Builder object,
@@ -2558,34 +2576,36 @@ namespace BioGTK
 
         private void ImageView_FocusInEvent(object o, FocusInEventArgs args)
         {
-            //App.SelectWindow(this.Title);
+            if (Images.Count == 0)
+                return;
+            App.viewer = this;
+            if (OwnerTabs != null)
+                App.tabsView = OwnerTabs;
         }
 
         private void ImageView_Destroyed(object o, EventArgs args)
         {
             _destroyRequested = true;
+            lock (openViewers)
+                openViewers.Remove(this);
+
             // Guard: DeleteEvent already performed full cleanup. Only run if
             // this viewer is still registered (e.g. programmatic Destroy()
             // without going through the close button).
-            if (App.tabsView == null) return;
-            // Check if we're still in the viewers list; if not, cleanup already happened.
-            bool stillRegistered = false;
-            for (int v = 0; v < App.tabsView.GetViewerCount(); v++)
+            var tabs = OwnerTabs;
+            if (tabs == null)
             {
-                if (App.tabsView.GetViewer(v) == this)
-                {
-                    stillRegistered = true;
-                    break;
-                }
+                if (ReferenceEquals(App.viewer, this))
+                    App.viewer = null;
+                return;
             }
-            if (!stillRegistered) return;
 
-            App.tabsView.RemoveViewer(this);
+            tabs.RemoveViewer(this);
             CleanupViewerResources();
             foreach (var item in this.Images.ToArray())
             {
                 BioLib.Images.images.Remove(item);
-                App.tabsView.RemoveTab(item.Filename);
+                tabs.RemoveTab(item.Filename);
                 item.Dispose();
             }
             this.Images.Clear();
@@ -2991,14 +3011,15 @@ namespace BioGTK
 
             // Remove this viewer from the TabsView list BEFORE disposing images,
             // so no event handler can re-present it while we're tearing down.
-            App.tabsView.RemoveViewer(this);
+            var tabs = OwnerTabs;
+            tabs?.RemoveViewer(this);
             CleanupViewerResources();
 
             for (int i = 0; i < this.Images.Count; i++)
             {
                 var item = this.Images[i];
                 BioLib.Images.images.Remove(item);
-                App.tabsView.RemoveTab(item.Filename);
+                tabs?.RemoveTab(item.Filename);
                 item.Dispose();
             }
             this.Images.Clear();
@@ -3848,6 +3869,8 @@ namespace BioGTK
                     rgbStack.VisibleChild = rgbStack.Children[0];
                 }
                 RefreshDisplayState(invalidatePyramidalTiles: true);
+                if (ReferenceEquals(this, App.viewer) && SelectedImage is { } image)
+                    GtkAutomation.CaptureViewerAction(image, GtkAutomation.ViewMode, value.ToString());
             }
         }
         /* A property that returns the R channel of the selected image. */
@@ -3881,7 +3904,8 @@ namespace BioGTK
             get { return origin; }
             set
             {
-                if (AllowNavigation)
+                bool navigated = AllowNavigation;
+                if (navigated)
                     origin = value;
                 if (View != null)
                 {
@@ -3891,6 +3915,8 @@ namespace BioGTK
                     else
                         View.QueueDraw();
                 }
+                if (navigated && SelectedImage?.isPyramidal == false)
+                    CaptureAutomationViewport();
             }
         }
         /* Origin of the viewer in microns */
@@ -3961,6 +3987,7 @@ namespace BioGTK
                     // is the viewport-safe equivalent.
                     sKSlideRenderer?.InvalidateRenderState();
                     UpdateView();
+                    CaptureAutomationViewport();
                 }
                 else if (View != null)
                 {
@@ -4091,6 +4118,8 @@ namespace BioGTK
             }
         }
 
+        private const double MinimumStackScale = 1e-6;
+        private const double MaximumStackScale = 4096.0;
         SizeF scale = new SizeF(1, 1);
         /* A property that is used to set the scale of the view. */
         public SizeF Scale
@@ -4395,8 +4424,8 @@ namespace BioGTK
             double oldScaleY = Math.Max(double.Epsilon, Scale.Height);
             // Keep zoom-out effectively unbounded while avoiding zero/negative
             // scale values that would break coordinate conversion.
-            double newScaleX = Math.Clamp(oldScaleX * factor, 1e-6, 4096.0);
-            double newScaleY = Math.Clamp(oldScaleY * factor, 1e-6, 4096.0);
+            double newScaleX = Math.Clamp(oldScaleX * factor, MinimumStackScale, MaximumStackScale);
+            double newScaleY = Math.Clamp(oldScaleY * factor, MinimumStackScale, MaximumStackScale);
 
             // Non-pyramidal rendering uses:
             // screen = pixelsPerMicron * scale * (world + Origin).
@@ -5002,6 +5031,107 @@ namespace BioGTK
             GoToImage(SelectedIndex);
         }
 
+        internal ViewerViewport GetAutomationViewport()
+        {
+            if (TryReadAutomationViewport(SelectedImage, out var viewport))
+                return viewport;
+
+            throw new InvalidOperationException("Show the image viewer before reading its visible region.");
+        }
+
+        internal void ApplyAutomationViewport(ViewerViewport viewport)
+        {
+            var image = SelectedImage;
+            if (!TryGetAutomationViewportGeometry(image, out var bounds, out int width, out int height))
+                throw new InvalidOperationException("Show the image viewer before restoring its visible region.");
+            if (!AllowNavigation)
+                throw new InvalidOperationException("Enable navigation in the image viewer before restoring its visible region.");
+
+            var center = viewport.GetCenter(bounds);
+            double regionWidth = viewport.Width * bounds.W;
+            double regionHeight = viewport.Height * bounds.H;
+            if (!viewport.IsValid || !double.IsFinite(center.X) || !double.IsFinite(center.Y) ||
+                !double.IsFinite(regionWidth) || !double.IsFinite(regionHeight) || regionWidth <= 0 || regionHeight <= 0)
+                throw new ArgumentOutOfRangeException(nameof(viewport), "The recorded region does not fit the active image geometry.");
+
+            if (image.isPyramidal)
+            {
+                double resolution = Math.Max(regionWidth / width, regionHeight / height);
+                var targetOrigin = new PointD(center.X - width / 2.0 * resolution, center.Y - height / 2.0 * resolution);
+                if (!double.IsFinite(resolution) || resolution <= 0 ||
+                    !double.IsFinite(targetOrigin.X) || !double.IsFinite(targetOrigin.Y))
+                    throw new ArgumentOutOfRangeException(nameof(viewport), "The recorded region is outside the viewer's zoom range.");
+                image.Resolution = resolution;
+                PyramidalOrigin = targetOrigin;
+            }
+            else
+            {
+                double fitScale = Math.Min(width / (regionWidth * PxWmicron), height / (regionHeight * PxHmicron));
+                float targetScale = (float)Math.Clamp(fitScale, MinimumStackScale, MaximumStackScale);
+                var targetOrigin = new PointD(width / (2 * PxWmicron * targetScale) - center.X,
+                    height / (2 * PxHmicron * targetScale) - center.Y);
+                if (!double.IsFinite(fitScale) || fitScale <= 0 ||
+                    !double.IsFinite(targetOrigin.X) || !double.IsFinite(targetOrigin.Y))
+                    throw new ArgumentOutOfRangeException(nameof(viewport), "The recorded region is outside the viewer's zoom range.");
+                Scale = new SizeF(targetScale, targetScale);
+                Origin = targetOrigin;
+                UpdateView(true);
+            }
+        }
+
+        private void CaptureAutomationViewport()
+        {
+            if (_suppressViewUpdates || _isApplyingGoToImage || _updatingGui ||
+                !ReferenceEquals(this, App.viewer) || App.Automation?.IsRecording != true)
+                return;
+
+            var image = SelectedImage;
+            if (TryReadAutomationViewport(image, out var viewport))
+                GtkAutomation.CaptureViewerAction(image, GtkAutomation.Viewport, viewport.Serialize(), replacePrevious: true);
+        }
+
+        private bool TryReadAutomationViewport(BioImage image, out ViewerViewport viewport)
+        {
+            viewport = default;
+            if (!TryGetAutomationViewportGeometry(image, out var bounds, out int width, out int height))
+                return false;
+
+            RectangleD region;
+            if (image.isPyramidal)
+                region = new RectangleD(PyramidalOrigin.X, PyramidalOrigin.Y, width * Resolution, height * Resolution);
+            else
+                region = new RectangleD(-Origin.X, -Origin.Y, width / (PxWmicron * Scale.Width), height / (PxHmicron * Scale.Height));
+
+            viewport = ViewerViewport.FromRegion(bounds, region);
+            return viewport.IsValid;
+        }
+
+        private bool TryGetAutomationViewportGeometry(BioImage image, out RectangleD bounds, out int width, out int height)
+        {
+            bounds = default;
+            width = View?.AllocatedWidth ?? 0;
+            height = View?.AllocatedHeight ?? 0;
+            if (image == null || width < 2 || height < 2)
+                return false;
+
+            if (image.isPyramidal)
+            {
+                TryGetPyramidalViewerBounds(image, out double minX, out double minY, out double maxX, out double maxY);
+                bounds = new RectangleD(minX, minY, maxX - minX, maxY - minY);
+            }
+            else
+            {
+                if (!double.IsFinite(PxWmicron) || PxWmicron <= 0 || !double.IsFinite(PxHmicron) || PxHmicron <= 0)
+                    return false;
+                bounds = new RectangleD(image.Volume.Location.X, image.Volume.Location.Y,
+                    Math.Max(image.Volume.Width, image.SizeX * image.PhysicalSizeX),
+                    Math.Max(image.Volume.Height, image.SizeY * image.PhysicalSizeY));
+            }
+
+            return double.IsFinite(bounds.X) && double.IsFinite(bounds.Y) &&
+                double.IsFinite(bounds.W) && bounds.W > 0 && double.IsFinite(bounds.H) && bounds.H > 0;
+        }
+
         private static bool IsZarrSource(BioImage image)
         {
             if (image == null)
@@ -5145,6 +5275,18 @@ namespace BioGTK
 
                 return false;
             });
+        }
+
+        internal void CheckAutomationImageSelection(int index)
+        {
+            if (index < 0 || index >= Images.Count)
+                throw new ArgumentOutOfRangeException(nameof(index));
+
+            if (index != SelectedIndex &&
+                (_isApplyingGoToImage || View == null || View.AllocatedWidth < 10 || View.AllocatedHeight < 10))
+            {
+                throw new InvalidOperationException($"Show the viewer for “{Images[index].Filename}” before replaying the recording.");
+            }
         }
 
         public void GoToImage(int i)

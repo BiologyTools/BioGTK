@@ -1,0 +1,178 @@
+#nullable enable
+
+using Gtk;
+using IOPath = System.IO.Path;
+
+namespace BioGTK
+{
+    internal sealed class GuiRecorderControls : Box
+    {
+        internal static readonly TimeSpan PlaybackDelay = TimeSpan.FromSeconds(2);
+
+        private readonly Window owner;
+        private readonly Button start = new Button("Record GUI");
+        private readonly Button play = new Button("Play");
+        private readonly Button open = new Button("Open…");
+        private readonly Button save = new Button("Save…");
+        private readonly Label status = new Label("Record desktop mouse and keyboard input. Use Stop or press F12 to finish.") { Xalign = 0, LineWrap = true };
+        private GuiRecording? recording;
+
+        internal GuiRecorderControls(Window owner) : base(Orientation.Vertical, 6)
+        {
+            this.owner = owner;
+            BorderWidth = 6;
+            var buttons = new Box(Orientation.Horizontal, 6);
+            foreach (var button in new[] { start, play, open, save })
+                buttons.PackStart(button, false, false, 0);
+            PackStart(buttons, false, false, 0);
+            PackStart(status, false, false, 0);
+            start.Clicked += async (_, _) => await RunAsync(capture: true);
+            play.Clicked += async (_, _) => await RunAsync(capture: false);
+            open.Clicked += (_, _) => ChooseFile(saving: false);
+            save.Clicked += (_, _) => ChooseFile(saving: true);
+            UpdateButtons();
+        }
+
+        private async Task RunAsync(bool capture)
+        {
+            var selected = recording;
+            if (!capture && (selected == null || !ConfirmPlayback(owner, selected)))
+                return;
+
+            UpdateButtons(busy: true);
+            owner.Hide();
+            GuiRecordingStopWindow? stopWindow = null;
+            GuiRecording? captured = null;
+            string message;
+            try
+            {
+                if (capture)
+                {
+                    stopWindow = new GuiRecordingStopWindow();
+                    var pending = App.GuiAutomation.RecordAsync(stopWindow.Token, () => stopWindow.PointerPress);
+                    if (!pending.IsCompleted)
+                        stopWindow.ShowAll();
+                    captured = await pending.ConfigureAwait(false);
+                    message = captured.Events.Count > 0 ? $"Recorded {captured.Events.Count} input events." : "No GUI input recorded.";
+                }
+                else
+                {
+                    await App.GuiAutomation.ReplayAsync(selected!, PlaybackDelay).ConfigureAwait(false);
+                    message = "GUI playback finished.";
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                message = "GUI playback stopped.";
+            }
+            catch (Exception ex)
+            {
+                message = ex.Message;
+            }
+
+            Application.Invoke((_, _) =>
+            {
+                if (stopWindow == null)
+                    RestoreRecorder();
+                else
+                    stopWindow.Finish(RestoreRecorder);
+            });
+
+            void RestoreRecorder()
+            {
+                if (captured?.Events.Count > 0)
+                {
+                    recording = captured;
+                    message = WithPointerInstructions(message, captured);
+                }
+                status.Text = message;
+                UpdateButtons();
+                owner.Show();
+                owner.Present();
+            }
+        }
+
+        internal static bool ConfirmPlayback(Window owner, GuiRecording selected)
+        {
+            if (!selected.NeedsPointerStart)
+                return true;
+
+            using var dialog = new MessageDialog(owner, DialogFlags.Modal | DialogFlags.DestroyWithParent,
+                MessageType.Info, ButtonsType.None,
+                "After choosing Play, you have two seconds to place the pointer at the recording’s starting point. Press F12 to stop playback.");
+            dialog.Title = "Play GUI recording";
+            dialog.AddButton("_Cancel", ResponseType.Cancel);
+            dialog.AddButton("_Play", ResponseType.Accept);
+            dialog.DefaultResponse = ResponseType.Accept;
+            try
+            {
+                return dialog.Run() == (int)ResponseType.Accept;
+            }
+            finally
+            {
+                dialog.Destroy();
+            }
+        }
+
+        private void UpdateButtons(bool busy = false)
+        {
+            start.Sensitive = open.Sensitive = !busy;
+            play.Sensitive = save.Sensitive = !busy && recording?.Events.Count > 0;
+            play.TooltipText = recording?.NeedsPointerStart == true
+                ? "During the two-second countdown, place the pointer at the recording’s starting point. Press F12 to stop."
+                : "Playback begins after two seconds. Press F12 to stop.";
+        }
+
+        private static string WithPointerInstructions(string message, GuiRecording? selected) =>
+            selected?.NeedsPointerStart == true
+                ? $"{message}\nPlace the pointer at the recording’s starting point before playback. Pointer acceleration can change how far it moves."
+                : message;
+
+        private void ChooseFile(bool saving)
+        {
+            using var chooser = new FileChooserDialog(saving ? "Save GUI recording" : "Open GUI recording", owner,
+                saving ? FileChooserAction.Save : FileChooserAction.Open,
+                "_Cancel", ResponseType.Cancel, saving ? "_Save" : "_Open", ResponseType.Accept);
+            var filter = new FileFilter { Name = "GUI recordings (*.json)" };
+            filter.AddPattern("*.json");
+            chooser.AddFilter(filter);
+            try
+            {
+                string directory = GuiAutomation.RecordingsDirectory;
+                if (saving)
+                    Directory.CreateDirectory(directory);
+                if (Directory.Exists(directory))
+                    chooser.SetCurrentFolder(directory);
+                if (saving)
+                    chooser.CurrentName = "gui-recording.json";
+                if (chooser.Run() != (int)ResponseType.Accept)
+                    return;
+
+                var filename = chooser.Filename;
+                chooser.Hide();
+                if (saving)
+                {
+                    if (!RecordingLibrary.HasJsonExtension(filename))
+                        filename += ".json";
+                    bool replace = File.Exists(filename);
+                    if (replace && !Recorder.ConfirmRecordingReplacement(owner, filename))
+                        return;
+                    recording?.Save(filename, overwrite: replace);
+                }
+                else
+                    recording = GuiRecording.Load(filename);
+                string message = saving ? $"Saved {IOPath.GetFileName(filename)}." : $"Loaded {IOPath.GetFileName(filename)}.";
+                status.Text = WithPointerInstructions(message, recording);
+                UpdateButtons();
+            }
+            catch (Exception ex)
+            {
+                status.Text = ex.Message;
+            }
+            finally
+            {
+                chooser.Destroy();
+            }
+        }
+    }
+}

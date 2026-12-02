@@ -488,6 +488,8 @@
     <PackageReference Include="OpenTK.Windowing.Common" Version="4.9.4" />
     <PackageReference Include="OpenTK.Windowing.Desktop" Version="4.9.4" />
     <PackageReference Include="ScottPlot" Version="5.1.59" />
+    <PackageReference Include="SharpHook" Version="8.0.3" />
+    <PackageReference Include="Interop.UIAutomationClient" Version="10.19041.0" />
     <PackageReference Include="SkiaSharp" Version="4.157.0" />
     <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.157.0" />
     <PackageReference Include="SkiaSharp.NativeAssets.macOS" Version="4.157.0" />

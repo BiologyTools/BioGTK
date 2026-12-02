@@ -11,8 +11,10 @@ namespace BioGTK
         internal static readonly bool IsPackagedMacApp = OperatingSystem.IsMacOS() &&
             Directory.Exists(Path.Combine(executableDirectory, "..", "Resources", "Gtk"));
 
-        internal static string DirectoryPath => IsPackagedMacApp
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BioGTK")
-            : executableDirectory;
+        internal static string UserDataDirectory => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify),
+            "BioGTK");
+
+        internal static string DirectoryPath => IsPackagedMacApp ? UserDataDirectory : executableDirectory;
     }
 }
