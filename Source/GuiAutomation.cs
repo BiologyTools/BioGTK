@@ -45,7 +45,8 @@ namespace BioGTK
 
         public Task<GuiRecording> RecordAsync() => RecordAsync(CancellationToken.None);
 
-        internal Task<GuiRecording> RecordAsync(CancellationToken stopToken, Func<StopPress?>? getStopPress = null) =>
+        internal Task<GuiRecording> RecordAsync(CancellationToken stopToken, Func<StopPress?>? getStopPress = null,
+            bool promptUserIfDisabled = false) =>
             WithHookAsync(async (hook, run, token) =>
         {
             var events = new List<(GuiInput Input, Task<GuiElementTarget?>? Target, long Timestamp, WaylandPointerMotion.EventTime? NativeTime)>();
@@ -210,7 +211,7 @@ namespace BioGTK
                 captured.Add(entry.Input with { Milliseconds = milliseconds, Target = target });
             }
             return new GuiRecording(captured);
-        }, stopToken);
+        }, stopToken, promptUserIfDisabled);
 
         internal sealed record StopPress(long Timestamp, int X, int Y, int Width, int Height, int Scale)
         {
@@ -220,7 +221,10 @@ namespace BioGTK
                 x >= X * scale && x < (X + Width) * scale && y >= Y * scale && y < (Y + Height) * scale;
         }
 
-        public async Task ReplayAsync(GuiRecording recording, TimeSpan preparationTime = default)
+        public Task ReplayAsync(GuiRecording recording, TimeSpan preparationTime = default) =>
+            ReplayAsync(recording, preparationTime, promptUserIfDisabled: false);
+
+        internal async Task ReplayAsync(GuiRecording recording, TimeSpan preparationTime, bool promptUserIfDisabled)
         {
             ArgumentNullException.ThrowIfNull(recording);
             var unsupported = recording.Events.FirstOrDefault(input =>
@@ -305,7 +309,7 @@ namespace BioGTK
                         simulator.SimulateMouseRelease(button);
                 }
                 return true;
-            }).ConfigureAwait(false);
+            }, promptUserIfDisabled: promptUserIfDisabled).ConfigureAwait(false);
         }
 
         private static bool CanResolveTarget(GuiElementBackend backend, GuiInputKind kind) => backend switch
@@ -376,10 +380,10 @@ namespace BioGTK
         private static bool UsesLibinput(LinuxBackend backend) => backend is LinuxBackend.X11 or LinuxBackend.Wayland;
 
         private async Task<T> WithHookAsync<T>(Func<SimpleGlobalHook, Func<Task>, CancellationToken, Task<T>> operation,
-            CancellationToken stopToken = default)
+            CancellationToken stopToken = default, bool promptUserIfDisabled = false)
         {
             if (OperatingSystem.IsMacOS() && hookProvider == null)
-                MacGuiElements.EnsureAccess();
+                MacGuiElements.EnsureAccess(promptUserIfDisabled);
 
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
             lock (sync)

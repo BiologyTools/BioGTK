@@ -104,7 +104,7 @@ namespace BioGTK
 
             var restore = restoreRecorder;
             restoreRecorder = null;
-            Destroy();
+            Dispose();
             stop.Dispose();
             restore();
         }

@@ -20,7 +20,7 @@ For a build with interactive ImageJ dialogs, use BioLib with macOS dialog suppor
 
 ## Build in GitHub Actions
 
-[Build macOS DMG](../../.github/workflows/build-macos-dmg.yml) runs on pushes to `main` and can be started manually from the Actions tab. Both jobs run on Apple Silicon. The Intel job installs x64 GTK from conda-forge and runs its cache tools through Rosetta. The workflow uploads separate ad hoc-signed `BioGTK-macos-arm64.dmg` and `BioGTK-macos-x64.dmg` files to the run's Artifacts section.
+[Build macOS DMG](../../.github/workflows/build-macos-dmg.yml) runs on pushes to `main` and can be started manually from the Actions tab. The Apple Silicon job installs GTK from Homebrew, and the Intel job installs x64 GTK from conda-forge. Each job tests app startup on its native architecture and uploads an ad hoc-signed DMG to the run’s Artifacts section.
 
 ## Sign a download for distribution
 
@@ -34,3 +34,12 @@ python3 Source/packaging/build-macos-dmg.py \
 ```
 
 The script signs the app and DMG, waits for notarization, and staples the ticket before placing the image at the output path. Test each downloaded DMG on a Mac of the matching architecture without Homebrew or .NET. Drag the app into Applications, launch it from Finder, and open an image.
+
+## Verify GUI recording on an installed Mac build
+
+Use a regular desktop session with the installed `BioGTK.app`. Test with a disposable TextEdit document long enough to scroll.
+
+1. In BioGTK, open **Run → GUI Recordings → Open GUI Recorder…** and choose **Record GUI**. If macOS asks for Accessibility access, allow BioGTK in **System Settings → Privacy & Security → Accessibility**, then retry.
+2. Move the pointer to TextEdit, click in the document, type a short line, drag to select it, and scroll. Press **F12** or click **Stop GUI recording**. Save the recording in the offered recordings folder.
+3. Restore the original document contents and scroll position, then move the TextEdit window without changing its title. Select the saved recording under **Run → GUI Recordings**. Check that the pointer targets the moved document and that the click, text, drag selection, and scroll are replayed.
+4. Repeat playback and press **F12** before the recorded sequence finishes. Check that replay stops and you can type and click normally afterward.

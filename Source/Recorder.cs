@@ -226,9 +226,7 @@ namespace BioGTK
             using var confirm = new MessageDialog(owner, DialogFlags.Modal | DialogFlags.DestroyWithParent,
                 MessageType.Question, ButtonsType.YesNo, "{0}", $"Replace the existing recording “{IOPath.GetFileName(path)}”?");
             confirm.DefaultResponse = ResponseType.No;
-            bool replace = confirm.Run() == (int)ResponseType.Yes;
-            confirm.Destroy();
-            return replace;
+            return confirm.Run() == (int)ResponseType.Yes;
         }
 
         private static string DescribeRecording(Automation.Recording recording) =>

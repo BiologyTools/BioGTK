@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
+using SharpHook.Providers;
 
 namespace BioGTK
 {
@@ -17,10 +18,12 @@ namespace BioGTK
         private const uint PointValue = 1;
         private const uint SizeValue = 2;
 
-        internal static void EnsureAccess()
+        internal static void EnsureAccess(bool promptUserIfDisabled = false)
         {
-            if (AXIsProcessTrusted() == 0)
-                throw new InvalidOperationException("Allow BioGTK under System Settings → Privacy & Security → Accessibility to record or replay GUI input.");
+            if (AXIsProcessTrusted() != 0 || (promptUserIfDisabled && UioHookProvider.Instance.IsAxApiEnabled(true)))
+                return;
+
+            throw new InvalidOperationException("Allow BioGTK under System Settings → Privacy & Security → Accessibility, then try recording or replaying again.");
         }
 
         internal static GuiElementTarget? Capture(short x, short y, bool wheel = false)

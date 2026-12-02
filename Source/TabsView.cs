@@ -1745,7 +1745,7 @@ namespace BioGTK
         {
             var recording = App.GuiAutomation.LoadSavedRecording(name);
             if (GuiRecorderControls.ConfirmPlayback(this, recording))
-                await App.GuiAutomation.ReplayAsync(recording, GuiRecorderControls.PlaybackDelay);
+                await App.GuiAutomation.ReplayAsync(recording, GuiRecorderControls.PlaybackDelay, promptUserIfDisabled: true);
         }
 
         /// It saves all the ROIs in the current image to a file

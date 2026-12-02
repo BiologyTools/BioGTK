@@ -75,7 +75,6 @@ namespace BioGTK
                                 using var dialog = new MessageDialog(parent, DialogFlags.Modal | DialogFlags.DestroyWithParent,
                                     MessageType.Error, ButtonsType.Close, "{0}", ex.Message);
                                 dialog.Run();
-                                dialog.Destroy();
                             });
                         }
                     };

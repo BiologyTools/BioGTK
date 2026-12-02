@@ -16,6 +16,7 @@ namespace BioGTK
         private readonly Button save = new Button("Save…");
         private readonly Label status = new Label("Record desktop mouse and keyboard input. Use Stop or press F12 to finish.") { Xalign = 0, LineWrap = true };
         private GuiRecording? recording;
+        private bool hasUnsavedRecording;
 
         internal GuiRecorderControls(Window owner) : base(Orientation.Vertical, 6)
         {
@@ -36,6 +37,8 @@ namespace BioGTK
         private async Task RunAsync(bool capture)
         {
             var selected = recording;
+            if (capture && !ConfirmReplacingUnsavedRecording())
+                return;
             if (!capture && (selected == null || !ConfirmPlayback(owner, selected)))
                 return;
 
@@ -49,7 +52,8 @@ namespace BioGTK
                 if (capture)
                 {
                     stopWindow = new GuiRecordingStopWindow();
-                    var pending = App.GuiAutomation.RecordAsync(stopWindow.Token, () => stopWindow.PointerPress);
+                    var pending = App.GuiAutomation.RecordAsync(stopWindow.Token, () => stopWindow.PointerPress,
+                        promptUserIfDisabled: true);
                     if (!pending.IsCompleted)
                         stopWindow.ShowAll();
                     captured = await pending.ConfigureAwait(false);
@@ -57,7 +61,8 @@ namespace BioGTK
                 }
                 else
                 {
-                    await App.GuiAutomation.ReplayAsync(selected!, PlaybackDelay).ConfigureAwait(false);
+                    await App.GuiAutomation.ReplayAsync(selected!, PlaybackDelay, promptUserIfDisabled: true)
+                        .ConfigureAwait(false);
                     message = "GUI playback finished.";
                 }
             }
@@ -83,6 +88,7 @@ namespace BioGTK
                 if (captured?.Events.Count > 0)
                 {
                     recording = captured;
+                    hasUnsavedRecording = true;
                     message = WithPointerInstructions(message, captured);
                 }
                 status.Text = message;
@@ -104,14 +110,7 @@ namespace BioGTK
             dialog.AddButton("_Cancel", ResponseType.Cancel);
             dialog.AddButton("_Play", ResponseType.Accept);
             dialog.DefaultResponse = ResponseType.Accept;
-            try
-            {
-                return dialog.Run() == (int)ResponseType.Accept;
-            }
-            finally
-            {
-                dialog.Destroy();
-            }
+            return dialog.Run() == (int)ResponseType.Accept;
         }
 
         private void UpdateButtons(bool busy = false)
@@ -128,7 +127,66 @@ namespace BioGTK
                 ? $"{message}\nPlace the pointer at the recording’s starting point before playback. Pointer acceleration can change how far it moves."
                 : message;
 
-        private void ChooseFile(bool saving)
+        private bool ConfirmReplacingUnsavedRecording()
+        {
+            if (!hasUnsavedRecording)
+                return true;
+
+            ResponseType response;
+            using (var dialog = new MessageDialog(owner, DialogFlags.Modal | DialogFlags.DestroyWithParent,
+                MessageType.Question, ButtonsType.None, "Save the current GUI recording before replacing it?"))
+            {
+                dialog.Title = "Unsaved GUI recording";
+                dialog.AddButton("_Cancel", ResponseType.Cancel);
+                dialog.AddButton("_Discard", ResponseType.Reject);
+                dialog.AddButton("_Save…", ResponseType.Accept);
+                dialog.DefaultResponse = ResponseType.Cancel;
+                response = (ResponseType)dialog.Run();
+            }
+
+            return response == ResponseType.Reject || (response == ResponseType.Accept && ChooseFile(saving: true));
+        }
+
+        private bool ChooseFile(bool saving)
+        {
+            if (saving && recording == null)
+                return false;
+
+            try
+            {
+                string? filename = SelectRecordingFile(saving);
+                if (filename == null)
+                    return false;
+
+                if (saving)
+                {
+                    if (!RecordingLibrary.HasJsonExtension(filename))
+                        filename += ".json";
+                    bool replace = File.Exists(filename);
+                    if (replace && !Recorder.ConfirmRecordingReplacement(owner, filename))
+                        return false;
+                    recording!.Save(filename, overwrite: replace);
+                }
+                else
+                {
+                    if (!ConfirmReplacingUnsavedRecording())
+                        return false;
+                    recording = GuiRecording.Load(filename);
+                }
+                hasUnsavedRecording = false;
+                string message = saving ? $"Saved {IOPath.GetFileName(filename)}." : $"Loaded {IOPath.GetFileName(filename)}.";
+                status.Text = WithPointerInstructions(message, recording);
+                UpdateButtons();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                status.Text = ex.Message;
+                return false;
+            }
+        }
+
+        private string? SelectRecordingFile(bool saving)
         {
             using var chooser = new FileChooserDialog(saving ? "Save GUI recording" : "Open GUI recording", owner,
                 saving ? FileChooserAction.Save : FileChooserAction.Open,
@@ -136,43 +194,16 @@ namespace BioGTK
             var filter = new FileFilter { Name = "GUI recordings (*.json)" };
             filter.AddPattern("*.json");
             chooser.AddFilter(filter);
-            try
-            {
-                string directory = GuiAutomation.RecordingsDirectory;
-                if (saving)
-                    Directory.CreateDirectory(directory);
-                if (Directory.Exists(directory))
-                    chooser.SetCurrentFolder(directory);
-                if (saving)
-                    chooser.CurrentName = "gui-recording.json";
-                if (chooser.Run() != (int)ResponseType.Accept)
-                    return;
 
-                var filename = chooser.Filename;
-                chooser.Hide();
-                if (saving)
-                {
-                    if (!RecordingLibrary.HasJsonExtension(filename))
-                        filename += ".json";
-                    bool replace = File.Exists(filename);
-                    if (replace && !Recorder.ConfirmRecordingReplacement(owner, filename))
-                        return;
-                    recording?.Save(filename, overwrite: replace);
-                }
-                else
-                    recording = GuiRecording.Load(filename);
-                string message = saving ? $"Saved {IOPath.GetFileName(filename)}." : $"Loaded {IOPath.GetFileName(filename)}.";
-                status.Text = WithPointerInstructions(message, recording);
-                UpdateButtons();
-            }
-            catch (Exception ex)
-            {
-                status.Text = ex.Message;
-            }
-            finally
-            {
-                chooser.Destroy();
-            }
+            string directory = GuiAutomation.RecordingsDirectory;
+            if (saving)
+                Directory.CreateDirectory(directory);
+            if (Directory.Exists(directory))
+                chooser.SetCurrentFolder(directory);
+            if (saving)
+                chooser.CurrentName = "gui-recording.json";
+
+            return chooser.Run() == (int)ResponseType.Accept ? chooser.Filename : null;
         }
     }
 }
