@@ -78,11 +78,24 @@ internal static class StartupHook
 
     private static void VerifyGuiCapture(Type automation, MethodInfo record)
     {
+        bool canPost = CGPreflightPostEventAccess();
+        var nativeMove = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? expectedMove = null;
+        EventHandler onLog = (_, args) =>
+        {
+            string? expected = Volatile.Read(ref expectedMove);
+            if (expected == null)
+                return;
+            object? entry = args.GetType().GetProperty("LogEntry")?.GetValue(args);
+            var text = entry?.GetType().GetProperty("FullText")?.GetValue(entry) as string;
+            if (text?.Contains("dispatch_mouse_move", StringComparison.Ordinal) == true && text.Contains(expected, StringComparison.Ordinal))
+                nativeMove.TrySetResult();
+        };
+        using var logger = canPost ? ObserveNativeInput(onLog) : null;
         var instance = Activator.CreateInstance(automation)!;
         using var stop = new CancellationTokenSource();
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var capture = (Task)record.Invoke(instance, new object?[] { stop.Token, null, false, ready })!;
-        bool canPost = CGPreflightPostEventAccess();
         nint pointer = 0;
         var marker = new Point();
         try
@@ -103,8 +116,12 @@ internal static class StartupHook
                     throw new InvalidOperationException("Could not read the Quartz pointer position.");
                 Point position = CGEventGetLocation(pointer);
                 marker = new Point { X = Math.Truncate(position.X), Y = Math.Truncate(position.Y) };
+                // The native hook marks software-posted Quartz input as simulated.
+                Volatile.Write(ref expectedMove, $"Mouse moved to {unchecked((uint)(int)marker.X)}, {unchecked((uint)(int)marker.Y)}.");
                 PostMove(new Point { X = marker.X + (marker.X > 5 ? -3 : 3), Y = marker.Y });
+                Thread.Sleep(100);
                 PostMove(marker);
+                nativeMove.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
             }
             Thread.Sleep(500);
             if (capture.IsCompleted)
@@ -125,19 +142,32 @@ internal static class StartupHook
         var events = (IEnumerable)result.GetType().GetProperty("Events")!.GetValue(result)!;
         if (canPost)
         {
-            bool received = events.Cast<object>().Any(input =>
+            bool recordedSyntheticMove = events.Cast<object>().Any(input =>
             {
                 var type = input.GetType();
                 return type.GetProperty("Kind")!.GetValue(input)?.ToString() == "Move" &&
                     Convert.ToInt32(type.GetProperty("X")!.GetValue(input)) == (int)marker.X &&
                     Convert.ToInt32(type.GetProperty("Y")!.GetValue(input)) == (int)marker.Y;
             });
-            if (!received)
-                throw new InvalidOperationException("The packaged macOS recorder did not capture its Quartz test movement.");
-            Console.WriteLine("The packaged GUI recorder captured Quartz pointer input and stopped on request.");
+            if (recordedSyntheticMove)
+                throw new InvalidOperationException("The packaged macOS recorder included a simulated Quartz movement in the recording.");
+            Console.WriteLine("The packaged GUI input hook received Quartz pointer input, filtered simulated movement, and stopped on request.");
         }
         else
             Console.WriteLine("The packaged GUI recorder started and stopped. Quartz event posting is unavailable to this runner.");
+    }
+
+    private static IDisposable ObserveNativeInput(EventHandler onLog)
+    {
+        var type = Assembly.Load("SharpHook").GetType("SharpHook.Logging.LogSource", true)!;
+        var register = type.GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .Single(method => method.Name == "RegisterOrGet" && method.GetParameters().Length == 1);
+        var debug = Enum.Parse(register.GetParameters()[0].ParameterType, "Debug");
+        var source = register.Invoke(null, new[] { debug })!;
+        var messages = type.GetEvent("MessageLogged")!;
+        var handler = Delegate.CreateDelegate(messages.EventHandlerType!, onLog.Target, onLog.Method);
+        messages.AddEventHandler(source, handler);
+        return (IDisposable)source;
     }
 
     private static void PostMove(Point point)
