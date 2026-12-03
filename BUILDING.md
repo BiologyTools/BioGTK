@@ -46,6 +46,10 @@ namespace BioGTKApp
 	- dotnet msbuild BioGTKApp.csproj /t:CreateTarball /p:RuntimeIdentifier=linux-x64 /p:Configuration=Release
 	- dotnet publish -c Release -r win-x64 --self-contained false /p:Platform="Any CPU" -o ./publish 	
 
+## Automation.NET package
+
+The repository's `NuGet.Config` restores Automation.NET from `Source/nuget`. The package includes its .NET 10 assembly and corresponding source. A project outside this repository that references BioGTK needs the same local package source in its NuGet configuration while Automation.NET is distributed through this checkout.
+
 ## Setting up segmentation models
 
 ### Segment Anything 2

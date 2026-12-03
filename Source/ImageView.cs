@@ -99,7 +99,12 @@ namespace BioGTK
 
             bool coordinateChanged = SelectedImage.Coordinate != previousCoordinate;
             if (coordinateChanged)
+            {
                 App.channelsTool?.RefreshStatisticsForCoordinate(SelectedImage, SelectedImage.Coordinate);
+                UpdateStatus();
+                if (!advancingTimePlayback && timePlaybackTimer != 0 && ReferenceEquals(timePlaybackImage, SelectedImage))
+                    RestartTimePlaybackTimer();
+            }
             if (SelectedImage.isPyramidal && coordinateChanged)
             {
                 PreparePyramidalCoordinateRender(SelectedImage.Coordinate.C != previousCoordinate.C);
@@ -1289,6 +1294,8 @@ namespace BioGTK
 
             _viewerCleanupDone = true;
             StopTimePlayback();
+            cachedTimingImage = null;
+            cachedTimingTask = null;
 
             _tileFetchCancellation?.Cancel();
             _tileFetchCancellation?.Dispose();
@@ -2444,6 +2451,15 @@ namespace BioGTK
             playSpeed.ButtonPressEvent += PlaySpeed_ButtonPressEvent;
             setValueRange.ButtonPressEvent += SetValueRange_ButtonPressEvent;
             loop.Activated += Loop_Activated;
+            useRecordedTiming = new CheckMenuItem("Use recorded timing") { Active = true, NoShowAll = true };
+            useRecordedTiming.Toggled += (_, _) =>
+            {
+                if (timePlaybackImage == null)
+                    return;
+                StopTimePlayback();
+                StartTimePlayback();
+            };
+            barMenu.Insert(useRecordedTiming, 2);
 
             zBar.ButtonPressEvent += ZBar_ButtonPressEvent;
             tBar.ButtonPressEvent += TBar_ButtonPressEvent;
@@ -2588,9 +2604,12 @@ namespace BioGTK
         {
             if (Images.Count == 0)
                 return;
+            if (!ReferenceEquals(App.viewer, this))
+                App.viewer?.StopTimePlayback();
             App.viewer = this;
             if (OwnerTabs != null)
                 App.tabsView = OwnerTabs;
+            UpdateStatus();
         }
 
         private void ImageView_Destroyed(object o, EventArgs args)
@@ -2626,7 +2645,15 @@ namespace BioGTK
         System.Threading.Thread threadZ = null;
         System.Threading.Thread threadC = null;
         private uint timePlaybackTimer;
-        private BioImage timePlaybackImage;
+        private BioImage? timePlaybackImage;
+        private BioImage? cachedTimingImage;
+        private Task<ImagePlaybackTiming?>? cachedTimingTask;
+        private ImagePlaybackTiming? timePlaybackTiming;
+        private CheckMenuItem useRecordedTiming;
+        private int timePlaybackRequest;
+        private bool advancingTimePlayback;
+        private readonly System.Diagnostics.Stopwatch timePlaybackClock = new();
+        private double timePlaybackDeadline;
         static bool playZ = false;
         static bool playC = false;
         static bool loopZ = true;
@@ -2705,7 +2732,7 @@ namespace BioGTK
             return endt > 0 ? Math.Min(endt, last) : last;
         }
 
-        private void StartTimePlayback()
+        private async void StartTimePlayback()
         {
             if (_destroyRequested || timePlaybackImage != null || !ReferenceEquals(App.viewer, this) ||
                 SelectedImage is not { SizeT: > 1 } image)
@@ -2713,30 +2740,124 @@ namespace BioGTK
 
             int last = GetTimePlaybackEnd(image);
             int first = Math.Clamp(startt, 0, last);
+            if (first >= last)
+                return;
+
             ZCT coordinate = image.Coordinate;
-            timePlaybackImage = image;
             if (coordinate.T < first || coordinate.T > last || (coordinate.T == last && !loopT))
                 SetCoordinateInternal(coordinate.Z, coordinate.C, first);
 
-            if (timePlaybackImage != null && first < last)
-                QueueTimePlayback();
+            timePlaybackImage = image;
+            int request = ++timePlaybackRequest;
+            if (useRecordedTiming.Active)
+            {
+                var timing = await GetImageTimingAsync(image).ConfigureAwait(false);
+                if (Thread.CurrentThread != _gtkMainThread)
+                {
+                    Application.Invoke((_, _) => CompleteTimePlaybackStart(image, request, timing));
+                    return;
+                }
+
+                CompleteTimePlaybackStart(image, request, timing);
+            }
             else
-                timePlaybackImage = null;
+                CompleteTimePlaybackStart(image, request, null);
+        }
+
+        private Task<ImagePlaybackTiming?> GetImageTimingAsync(BioImage image)
+        {
+            if (!ReferenceEquals(cachedTimingImage, image) || cachedTimingTask == null)
+            {
+                cachedTimingImage = image;
+                cachedTimingTask = ImagePlaybackTiming.ReadAsync(image);
+                if (!cachedTimingTask.IsCompleted)
+                    _ = RefreshPlaneStatusAsync(image, cachedTimingTask);
+            }
+
+            return cachedTimingTask;
+        }
+
+        private async Task RefreshPlaneStatusAsync(BioImage image, Task<ImagePlaybackTiming?> pending)
+        {
+            if (await pending.ConfigureAwait(false) == null)
+                return;
+
+            Application.Invoke((_, _) =>
+            {
+                if (!_destroyRequested && !_viewerCleanupDone && ReferenceEquals(cachedTimingTask, pending) &&
+                    ReferenceEquals(App.viewer, this) && ReferenceEquals(SelectedImage, image))
+                    UpdateStatus();
+            });
+        }
+
+        private void CompleteTimePlaybackStart(BioImage image, int request, ImagePlaybackTiming? timing)
+        {
+            if (request != timePlaybackRequest)
+                return;
+            if (_destroyRequested || !ReferenceEquals(App.viewer, this) || !ReferenceEquals(SelectedImage, image))
+            {
+                StopTimePlayback();
+                return;
+            }
+
+            timePlaybackTiming = timing;
+            RestartTimePlaybackTimer();
+        }
+
+        internal void UseFixedTimePlayback()
+        {
+            if (useRecordedTiming.Active)
+                useRecordedTiming.Active = false;
+            else if (timePlaybackImage != null)
+                RestartTimePlaybackTimer();
+        }
+
+        private void RestartTimePlaybackTimer()
+        {
+            RemoveTimePlaybackTimer();
+            timePlaybackClock.Restart();
+            timePlaybackDeadline = 0;
+            QueueTimePlayback();
+        }
+
+        internal static double GetTimePlaybackIntervalSeconds(ImagePlaybackTiming? timing, ZCT coordinate, int playbackEnd,
+            int fixedMilliseconds)
+        {
+            // The final frame of a loop uses the last interval inside the selected range.
+            var intervalFrom = new ZCT(coordinate.Z, coordinate.C, Math.Min(coordinate.T, playbackEnd - 1));
+            return timing?.GetIntervalSeconds(intervalFrom) ?? Math.Max(1, fixedMilliseconds) / 1000.0;
         }
 
         private void QueueTimePlayback()
         {
-            timePlaybackTimer = GLib.Timeout.Add((uint)Math.Max(1, waitt), AdvanceTimePlayback);
+            var image = timePlaybackImage!;
+            timePlaybackDeadline += GetTimePlaybackIntervalSeconds(timePlaybackTiming, image.Coordinate,
+                GetTimePlaybackEnd(image), waitt);
+            ScheduleTimePlayback();
+        }
+
+        private void ScheduleTimePlayback()
+        {
+            var remaining = (timePlaybackDeadline - timePlaybackClock.Elapsed.TotalSeconds) * 1000;
+            // Recheck the active viewer during long waits so playback stops promptly when selection changes.
+            var milliseconds = (uint)Math.Clamp(Math.Ceiling(remaining), 1, 1000);
+            timePlaybackTimer = GLib.Timeout.Add(milliseconds, AdvanceTimePlayback);
         }
 
         private bool AdvanceTimePlayback()
         {
             timePlaybackTimer = 0;
-            BioImage image = timePlaybackImage;
+            BioImage? image = timePlaybackImage;
             if (image == null || _destroyRequested || !ReferenceEquals(App.viewer, this) ||
                 !ReferenceEquals(image, SelectedImage))
             {
-                timePlaybackImage = null;
+                StopTimePlayback();
+                return false;
+            }
+
+            if (timePlaybackClock.Elapsed.TotalSeconds < timePlaybackDeadline)
+            {
+                ScheduleTimePlayback();
                 return false;
             }
 
@@ -2746,7 +2867,16 @@ namespace BioGTK
             if (first < last && (coordinate.T < last || loopT))
             {
                 int next = coordinate.T < first || coordinate.T >= last ? first : coordinate.T + 1;
-                SetCoordinateInternal(coordinate.Z, coordinate.C, next);
+                advancingTimePlayback = true;
+                try
+                {
+                    SetCoordinateInternal(coordinate.Z, coordinate.C, next);
+                }
+                finally
+                {
+                    advancingTimePlayback = false;
+                }
+
                 if (timePlaybackImage != null && (loopT || next < last))
                 {
                     QueueTimePlayback();
@@ -2754,13 +2884,21 @@ namespace BioGTK
                 }
             }
 
-            timePlaybackImage = null;
+            StopTimePlayback();
             return false;
         }
 
         private void StopTimePlayback()
         {
+            timePlaybackRequest++;
             timePlaybackImage = null;
+            timePlaybackTiming = null;
+            timePlaybackClock.Reset();
+            RemoveTimePlaybackTimer();
+        }
+
+        private void RemoveTimePlaybackTimer()
+        {
             if (timePlaybackTimer != 0)
             {
                 GLib.Source.Remove(timePlaybackTimer);
@@ -2776,7 +2914,10 @@ namespace BioGTK
         {
             bar = 2;
             if (args.Event.Button == 3)
+            {
+                useRecordedTiming.Hide();
                 barMenu.Popup();
+            }
         }
 
         /// If the user right clicks on the toolbar, the toolbar menu pops up
@@ -2787,7 +2928,10 @@ namespace BioGTK
         {
             bar = 1;
             if (args.Event.Button == 3)
+            {
+                useRecordedTiming.Visible = SelectedImage is { SizeT: > 1 };
                 barMenu.Popup();
+            }
         }
 
         /// If the user right clicks on the ZBar, the ZBar menu pops up
@@ -2798,7 +2942,10 @@ namespace BioGTK
         {
             bar = 0;
             if (args.Event.Button == 3)
+            {
+                useRecordedTiming.Hide();
                 barMenu.Popup();
+            }
         }
 
         /// If the user clicks on the loop button, then the loop variable for the current bar is toggled
@@ -3699,6 +3846,8 @@ namespace BioGTK
             {
                 _updatingGui = false;
             }
+
+            UpdateStatus();
         }
 
         private static string GetChannelDisplayLabel(Channel channel, int index)
@@ -4157,24 +4306,39 @@ namespace BioGTK
         /// It updates the status of the user.
         public void UpdateStatus()
         {
-            if (SelectedImage.Buffers.Count == 0 &&
-                SelectedImage.Type != BioImage.ImageType.well &&
-                !SelectedImage.IsZarrSource)
+            if (_destroyRequested || _viewerCleanupDone || !ReferenceEquals(App.viewer, this))
                 return;
-            string formattedResolution = FormatResolution(Resolution);
-            if (SelectedImage.Type == BioImage.ImageType.stack)
-                statusLabel.Text = (zBar.Value + 1) + "/" + (zBar.Adjustment.Upper + 1) + ", " + (cBar.Value + 1) + "/" + (cBar.Adjustment.Upper + 1) + ", " + (tBar.Value + 1) + "/" + (tBar.Adjustment.Upper + 1) + ", " +
-                    mousePoint + mouseColor + ", " + SelectedImage.Resolutions[0].PixelFormat.ToString() + ", (" + SelectedImage.Volume.Location.X.ToString("N2") + ", " + SelectedImage.Volume.Location.Y.ToString("N2") + ") "
-                    + Origin.X.ToString("N2") + "," + Origin.Y.ToString("N2") + ", Res:" + formattedResolution + " Level:" + Level;
-            else if (SelectedImage.Type == BioImage.ImageType.pyramidal || 
-                     SelectedImage.Type == BioImage.ImageType.well)
+
+            var image = SelectedImage;
+            if (image == null || image.Resolutions.Count == 0 ||
+                (image.Buffers.Count == 0 && image.Type != BioImage.ImageType.well && !image.IsZarrSource))
             {
-                string wellStatus = SelectedImage.Type == BioImage.ImageType.well
-                    ? ", WellIndex:" + SelectedImage.WellIndex
-                    : string.Empty;
-                statusLabel.Text = (zBar.Value + 1) + "/" + (zBar.Adjustment.Upper + 1) + ", " + (cBar.Value + 1) + "/" + (cBar.Adjustment.Upper + 1) + ", " + (tBar.Value + 1) + "/" + (tBar.Adjustment.Upper + 1) + ", " +
-                mousePoint + mouseColor + ", " + SelectedImage.Resolutions[0].PixelFormat.ToString() + ", (" + SelectedImage.Volume.Location.X.ToString("N2") + ", " + SelectedImage.Volume.Location.Y.ToString("N2") + ") "
-                + PyramidalOrigin.X.ToString("N2") + "," + PyramidalOrigin.Y.ToString("N2") + " , Level:" + Level + " Res:" + formattedResolution + wellStatus;
+                statusLabel.Text = string.Empty;
+                statusLabel.TooltipText = null;
+                return;
+            }
+
+            var timing = GetImageTimingAsync(image);
+            string planeTiming = timing.IsCompletedSuccessfully
+                ? timing.Result?.DescribePlaneTiming(image.Coordinate) ?? string.Empty
+                : string.Empty;
+            statusLabel.TooltipText = planeTiming.Length == 0 ? null : planeTiming;
+
+            string coordinates = $"{zBar.Value + 1}/{zBar.Adjustment.Upper + 1}, " +
+                $"{cBar.Value + 1}/{cBar.Adjustment.Upper + 1}, {tBar.Value + 1}/{tBar.Adjustment.Upper + 1}, ";
+            if (planeTiming.Length != 0)
+                coordinates += planeTiming + ", ";
+
+            string formattedResolution = FormatResolution(Resolution);
+            string imageStatus = coordinates + mousePoint + mouseColor + ", " + image.Resolutions[0].PixelFormat +
+                $", ({image.Volume.Location.X:N2}, {image.Volume.Location.Y:N2}) ";
+            if (image.Type == BioImage.ImageType.stack)
+                statusLabel.Text = imageStatus + $"{Origin.X:N2},{Origin.Y:N2}, Res:{formattedResolution} Level:{Level}";
+            else if (image.Type == BioImage.ImageType.pyramidal || image.Type == BioImage.ImageType.well)
+            {
+                string wellStatus = image.Type == BioImage.ImageType.well ? $", WellIndex:{image.WellIndex}" : string.Empty;
+                statusLabel.Text = imageStatus + $"{PyramidalOrigin.X:N2},{PyramidalOrigin.Y:N2} , Level:{Level} Res:{formattedResolution}" +
+                    wellStatus;
             }
         }
 

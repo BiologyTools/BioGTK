@@ -1,11 +1,11 @@
 # Build the macOS BioGTK DMGs
 
-On macOS, install the .NET 10 SDK, Xcode Command Line Tools, Python 3.9 or newer, and GTK 3 for your target architecture. Use the `BioGTKApp.csproj` executable project from the separate BioGTKApp checkout. That project's references should point to the BioGTK and BioLib source checkouts you want to publish.
+On macOS, install the .NET 10 SDK, Xcode Command Line Tools, Python 3.9 or newer, and GTK 3 and OpenSlide for your target architecture. Use the `BioGTKApp.csproj` executable project from the separate BioGTKApp checkout. That project's references should point to the BioGTK and BioLib source checkouts you want to publish.
 
 For a native build with Homebrew GTK 3, run these commands from the BioGTK repository root.
 
 ```sh
-brew install gtk+3
+brew install gtk+3 openslide
 python3 Source/packaging/build-macos-dmg.py \
   --app-project /path/to/BioGTKApp.csproj
 ```
@@ -20,7 +20,7 @@ For a build with interactive ImageJ dialogs, use BioLib with macOS dialog suppor
 
 ## Build in GitHub Actions
 
-[Build macOS DMG](../../.github/workflows/build-macos-dmg.yml) runs on pushes to `main` and can be started manually from the Actions tab. The Apple Silicon job installs GTK from Homebrew, and the Intel job installs x64 GTK from conda-forge. Each job tests app startup on its native architecture and uploads an ad hoc-signed DMG to the run’s Artifacts section. For builds with GUI recording, the package check also loads the bundled input hook, verifies absolute pointer support, and reports the app’s Accessibility status.
+[Build macOS DMG](../../.github/workflows/build-macos-dmg.yml) runs on pushes to `main` and can be started manually from the Actions tab. The Apple Silicon job installs GTK and OpenSlide from Homebrew, and the Intel job installs both from conda-forge. Each job checks app startup and opens TIFF stacks and Aperio slides before uploading an ad hoc-signed DMG. When macOS grants Accessibility access to the runner, the package check also starts and stops the input hook and checks that it captures a Quartz pointer event if event posting is available.
 
 ## Sign a download for distribution
 

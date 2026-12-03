@@ -1,5 +1,7 @@
 using System;
+using System.Collections;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -46,7 +48,8 @@ internal static class StartupHook
 
     private static void VerifyGuiAutomationBridge(Assembly bioGtk)
     {
-        if (bioGtk.GetType("BioGTK.GuiAutomation") == null)
+        var automation = bioGtk.GetType("BioGTK.GuiAutomation");
+        if (automation == null)
             return;
 
         var packagedLibrary = Path.Combine(AppContext.BaseDirectory, "libuiohook.dylib");
@@ -63,12 +66,144 @@ internal static class StartupHook
             Console.WriteLine("The packaged macOS GUI input hook loaded and reported absolute pointer support.");
             bool trusted = (bool)providerType.GetMethod("IsAxApiEnabled")!.Invoke(provider, new object[] { false })!;
             Console.WriteLine($"Accessibility access for the packaged app: {(trusted ? "granted" : "unavailable")}.");
+            var record = automation.GetMethod("RecordAsync", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (trusted && record?.GetParameters().Length == 4)
+                VerifyGuiCapture(automation, record);
         }
         finally
         {
             NativeLibrary.Free(library);
         }
     }
+
+    private static void VerifyGuiCapture(Type automation, MethodInfo record)
+    {
+        bool canPost = CGPreflightPostEventAccess();
+        var nativeMove = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? expectedMove = null;
+        EventHandler onLog = (_, args) =>
+        {
+            string? expected = Volatile.Read(ref expectedMove);
+            if (expected == null)
+                return;
+            object? entry = args.GetType().GetProperty("LogEntry")?.GetValue(args);
+            var text = entry?.GetType().GetProperty("FullText")?.GetValue(entry) as string;
+            if (text?.Contains("dispatch_mouse_move", StringComparison.Ordinal) == true && text.Contains(expected, StringComparison.Ordinal))
+                nativeMove.TrySetResult();
+        };
+        using var logger = canPost ? ObserveNativeInput(onLog) : null;
+        var instance = Activator.CreateInstance(automation)!;
+        using var stop = new CancellationTokenSource();
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var capture = (Task)record.Invoke(instance, new object?[] { stop.Token, null, false, ready })!;
+        nint pointer = 0;
+        var marker = new Point();
+        try
+        {
+            var first = Task.WhenAny(ready.Task, capture).WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+            if (first == capture)
+            {
+                capture.GetAwaiter().GetResult();
+                throw new InvalidOperationException("The macOS GUI recorder stopped before its input hook became ready.");
+            }
+            if (capture.IsCompleted)
+                throw new InvalidOperationException("The macOS GUI recorder stopped immediately after startup.");
+
+            if (canPost)
+            {
+                pointer = CGEventCreate(0);
+                if (pointer == 0)
+                    throw new InvalidOperationException("Could not read the Quartz pointer position.");
+                Point position = CGEventGetLocation(pointer);
+                marker = new Point { X = Math.Truncate(position.X), Y = Math.Truncate(position.Y) };
+                // The native hook marks software-posted Quartz input as simulated.
+                Volatile.Write(ref expectedMove, $"Mouse moved to {unchecked((uint)(int)marker.X)}, {unchecked((uint)(int)marker.Y)}.");
+                PostMove(new Point { X = marker.X + (marker.X > 5 ? -3 : 3), Y = marker.Y });
+                Thread.Sleep(100);
+                PostMove(marker);
+                nativeMove.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            }
+            Thread.Sleep(500);
+            if (capture.IsCompleted)
+            {
+                capture.GetAwaiter().GetResult();
+                throw new InvalidOperationException("The macOS GUI recorder stopped without a stop request.");
+            }
+        }
+        finally
+        {
+            stop.Cancel();
+            if (pointer != 0)
+                CFRelease(pointer);
+        }
+
+        capture.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+        var result = capture.GetType().GetProperty("Result")!.GetValue(capture)!;
+        var events = (IEnumerable)result.GetType().GetProperty("Events")!.GetValue(result)!;
+        if (canPost)
+        {
+            bool recordedSyntheticMove = events.Cast<object>().Any(input =>
+            {
+                var type = input.GetType();
+                return type.GetProperty("Kind")!.GetValue(input)?.ToString() == "Move" &&
+                    Convert.ToInt32(type.GetProperty("X")!.GetValue(input)) == (int)marker.X &&
+                    Convert.ToInt32(type.GetProperty("Y")!.GetValue(input)) == (int)marker.Y;
+            });
+            if (recordedSyntheticMove)
+                throw new InvalidOperationException("The packaged macOS recorder included a simulated Quartz movement in the recording.");
+            Console.WriteLine("The packaged GUI input hook received Quartz pointer input, filtered simulated movement, and stopped on request.");
+        }
+        else
+            Console.WriteLine("The packaged GUI recorder started and stopped. Quartz event posting is unavailable to this runner.");
+    }
+
+    private static IDisposable ObserveNativeInput(EventHandler onLog)
+    {
+        var type = Assembly.Load("SharpHook").GetType("SharpHook.Logging.LogSource", true)!;
+        var register = type.GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .Single(method => method.Name == "RegisterOrGet" && method.GetParameters().Length == 1);
+        var debug = Enum.Parse(register.GetParameters()[0].ParameterType, "Debug");
+        var source = register.Invoke(null, new[] { debug })!;
+        var messages = type.GetEvent("MessageLogged")!;
+        var handler = Delegate.CreateDelegate(messages.EventHandlerType!, onLog.Target, onLog.Method);
+        messages.AddEventHandler(source, handler);
+        return (IDisposable)source;
+    }
+
+    private static void PostMove(Point point)
+    {
+        const uint mouseMoved = 5;
+        const uint sessionTap = 1;
+        nint movement = CGEventCreateMouseEvent(0, mouseMoved, point, 0);
+        if (movement == 0)
+            throw new InvalidOperationException("Could not create Quartz test movement.");
+        try { CGEventPost(sessionTap, movement); }
+        finally { CFRelease(movement); }
+    }
+
+    private const string CoreGraphics = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
+    private const string CoreFoundation = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point
+    {
+        public double X;
+        public double Y;
+    }
+
+    [DllImport(CoreGraphics)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool CGPreflightPostEventAccess();
+    [DllImport(CoreGraphics)]
+    private static extern nint CGEventCreate(nint source);
+    [DllImport(CoreGraphics)]
+    private static extern Point CGEventGetLocation(nint input);
+    [DllImport(CoreGraphics)]
+    private static extern nint CGEventCreateMouseEvent(nint source, uint type, Point position, uint button);
+    [DllImport(CoreGraphics)]
+    private static extern void CGEventPost(uint location, nint input);
+    [DllImport(CoreFoundation)]
+    private static extern void CFRelease(nint reference);
 
     private static void RunCommand(Type controller, MethodInfo run, Assembly fiji, Assembly java,
         string command, string title, int expectedPixel)

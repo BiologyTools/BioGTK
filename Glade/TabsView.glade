@@ -138,6 +138,13 @@
                       </object>
                     </child>
                     <child>
+                      <object class="GtkMenuItem" id="exportAcquisitionMetadata">
+                        <property name="visible">True</property>
+                        <property name="can-focus">False</property>
+                        <property name="label" translatable="yes">Export Acquisition Metadata…</property>
+                      </object>
+                    </child>
+                    <child>
                       <object class="GtkMenuItem" id="saveTabOME">
                         <property name="visible">True</property>
                         <property name="can-focus">False</property>

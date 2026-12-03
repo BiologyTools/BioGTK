@@ -2,16 +2,22 @@
 
 using Gtk;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Action = System.Action;
+using StopPress = global::Automation.NET.GuiAutomation.StopPress;
 
 namespace BioGTK
 {
     internal sealed class GuiRecordingStopWindow : Window
     {
+        private const uint ExtendedFrameBounds = 9;
+        private const int VirtualScreenLeft = 76;
+        private const int VirtualScreenTop = 77;
+
         private readonly CancellationTokenSource stop = new();
         private Action? restoreRecorder;
         private bool pressHeld;
-        private volatile GuiAutomation.StopPress? pointerPress;
+        private volatile StopPress? pointerPress;
 
         internal GuiRecordingStopWindow() : base("GUI recording")
         {
@@ -46,7 +52,7 @@ namespace BioGTK
         }
 
         internal CancellationToken Token => stop.Token;
-        internal GuiAutomation.StopPress? PointerPress => pointerPress;
+        internal StopPress? PointerPress => pointerPress;
 
         [GLib.ConnectBefore]
         private void StopPressed(object sender, ButtonPressEventArgs args)
@@ -59,10 +65,10 @@ namespace BioGTK
             stop.Cancel();
         }
 
-        private GuiAutomation.StopPress ReadStopPress(long timestamp)
+        private StopPress ReadStopPress(long timestamp)
         {
-            if (OperatingSystem.IsWindows() && WindowsGuiElements.GetPhysicalWindowBounds(Window.Handle) is { } native)
-                return new GuiAutomation.StopPress(timestamp, native.X, native.Y, native.Width, native.Height, 1);
+            if (OperatingSystem.IsWindows() && ReadPhysicalWindowBounds(timestamp) is { } native)
+                return native;
 
             Window.GetOrigin(out int x, out int y);
             var size = Allocation;
@@ -73,16 +79,25 @@ namespace BioGTK
             if (OperatingSystem.IsWindows())
             {
                 // Convert the GDK coordinates if Windows cannot report the physical window bounds.
-                var origin = WindowsGuiElements.GetVirtualScreenOrigin();
-                return new GuiAutomation.StopPress(timestamp, x * scale + origin.X, y * scale + origin.Y,
+                return new StopPress(timestamp, x * scale + GetSystemMetrics(VirtualScreenLeft), y * scale + GetSystemMetrics(VirtualScreenTop),
                     size.Width * scale, size.Height * scale, 1);
             }
 
-            return new GuiAutomation.StopPress(timestamp, x, y, size.Width, size.Height, scale);
+            return new StopPress(timestamp, x, y, size.Width, size.Height, scale);
+        }
+
+        private StopPress? ReadPhysicalWindowBounds(long timestamp)
+        {
+            nint handle = gdk_win32_window_get_handle(Window.Handle);
+            if (handle == 0 || DwmGetWindowAttribute(handle, ExtendedFrameBounds, out var bounds, Marshal.SizeOf<WindowBounds>()) != 0 ||
+                bounds.Right <= bounds.Left || bounds.Bottom <= bounds.Top)
+                return null;
+
+            return new StopPress(timestamp, bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top, 1);
         }
 
         // GDK's root covers every display. Quartz mouse events use points relative to the primary display.
-        internal static GuiAutomation.StopPress FromQuartzBounds(long timestamp, Gdk.Rectangle bounds, Gdk.Rectangle primary) =>
+        internal static StopPress FromQuartzBounds(long timestamp, Gdk.Rectangle bounds, Gdk.Rectangle primary) =>
             new(timestamp, bounds.X - primary.X, bounds.Y - primary.Y, bounds.Width, bounds.Height, 1);
 
         [GLib.ConnectBefore]
@@ -123,5 +138,23 @@ namespace BioGTK
             stop.Dispose();
             restore();
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WindowBounds
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [DllImport("libgdk-3-0.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern nint gdk_win32_window_get_handle(nint window);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(nint window, uint attribute, out WindowBounds bounds, int size);
+
+        [DllImport("user32.dll")]
+        private static extern int GetSystemMetrics(int index);
     }
 }

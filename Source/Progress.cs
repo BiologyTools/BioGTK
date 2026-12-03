@@ -81,9 +81,12 @@ namespace BioGTK
         }
 
         // Called by the GTK progress timer so the bar, status and timing update together.
-        internal void UpdateSnapshot(double percent, string status, string timing)
+        internal void UpdateSnapshot(double? percent, string status, string timing)
         {
-            progressBar.Fraction = Math.Clamp(percent, 0, 100) / 100;
+            if (percent is double measured)
+                progressBar.Fraction = Math.Clamp(measured, 0, 100) / 100;
+            else
+                progressBar.Pulse();
             statusLabel.Text = status;
             progLabel.Text = timing;
         }
@@ -157,11 +160,11 @@ namespace BioGTK
     {
         private const int SampleLimit = 6;
         private readonly Queue<(double Seconds, double Percent)> _samples = new();
-        private string _phase;
+        private string? _phase;
         private (double Seconds, double Percent) _lastSample;
         private (double Seconds, double Percent) _runStart;
 
-        internal (TimeSpan? Remaining, bool IsPhaseEstimate) Update(double seconds, double percent, string phase)
+        internal (TimeSpan? Remaining, bool IsPhaseEstimate) Update(double seconds, double percent, string? phase)
         {
             if (!double.IsFinite(percent))
                 return (null, false);

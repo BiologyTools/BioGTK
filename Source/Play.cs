@@ -113,6 +113,7 @@ namespace BioGTK
         private void FpsT_Changed(object sender, EventArgs e)
         {
             ImageView.waitt = (int)(1000 / Math.Max(1, fpsT.Value));
+            App.viewer?.UseFixedTimePlayback();
         }
 
         private void FpsC_Changed(object sender, EventArgs e)

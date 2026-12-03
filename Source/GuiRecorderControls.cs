@@ -1,6 +1,7 @@
 #nullable enable
 
 using Gtk;
+using GuiRecording = global::Automation.NET.GuiRecording;
 using IOPath = System.IO.Path;
 
 namespace BioGTK
@@ -47,16 +48,24 @@ namespace BioGTK
             owner.Hide();
             GuiRecordingStopWindow? stopWindow = null;
             GuiRecording? captured = null;
+            bool failed = false;
             string message;
             try
             {
                 if (capture)
                 {
                     stopWindow = new GuiRecordingStopWindow();
+                    var inputReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                     var pending = App.GuiAutomation.RecordAsync(stopWindow.Token, () => stopWindow.PointerPress,
-                        promptUserIfDisabled: true);
-                    if (!pending.IsCompleted)
-                        stopWindow.ShowAll();
+                        promptUserIfDisabled: true, inputReady: inputReady);
+                    if (await Task.WhenAny(inputReady.Task, pending).ConfigureAwait(false) == inputReady.Task)
+                    {
+                        Application.Invoke((_, _) =>
+                        {
+                            if (!pending.IsCompleted)
+                                stopWindow.ShowAll();
+                        });
+                    }
                     captured = await pending.ConfigureAwait(false);
                     message = captured.Events.Count > 0 ? $"Recorded {captured.Events.Count} input events." : "No GUI input recorded.";
                 }
@@ -73,7 +82,9 @@ namespace BioGTK
             }
             catch (Exception ex)
             {
+                failed = true;
                 message = ex.Message;
+                Console.Error.WriteLine(ex);
             }
 
             Application.Invoke((_, _) =>
@@ -96,6 +107,13 @@ namespace BioGTK
                 UpdateButtons();
                 owner.Show();
                 owner.Present();
+                if (failed)
+                {
+                    using var dialog = new MessageDialog(owner, DialogFlags.Modal | DialogFlags.DestroyWithParent,
+                        MessageType.Error, ButtonsType.Close, "{0}", message);
+                    dialog.Title = capture ? "GUI Recording Failed" : "GUI Playback Failed";
+                    dialog.Run();
+                }
             }
         }
 

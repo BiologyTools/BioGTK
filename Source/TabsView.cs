@@ -413,15 +413,39 @@ namespace BioGTK
         {
             file = ZarrSource.Resolve(file);
             List<BioImage> roots = await CollectPyramidRootsInBackgroundAsync(file, openAllSeries);
-            for (int series = 0; series < roots.Count; series++)
+            if (roots.Count == 0)
+                return false;
+
+            await InvokeOnGtkThreadAsync(() =>
             {
-                BioImage im = roots[series];
-                if (roots.Count > 1)
-                    im.Rename(GetSeriesDisplayName(file, series, roots.Count));
-                Images.AddImage(im);
-                AddTab(im, file);
-            }
-            return roots.Count > 0;
+                for (int series = 0; series < roots.Count; series++)
+                {
+                    BioImage im = roots[series];
+                    if (roots.Count > 1)
+                        im.Rename(GetSeriesDisplayName(file, series, roots.Count));
+                    Images.AddImage(im);
+                    AddTab(im, file, retryOnGtkThread: false);
+                }
+            });
+            return true;
+        }
+
+        private static Task InvokeOnGtkThreadAsync(System.Action action)
+        {
+            var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Gtk.Application.Invoke((_, _) =>
+            {
+                try
+                {
+                    action();
+                    completed.SetResult();
+                }
+                catch (Exception ex)
+                {
+                    completed.SetException(ex);
+                }
+            });
+            return completed.Task;
         }
 
         private Task<List<BioImage>> CollectPyramidRootsInBackgroundAsync(string file, bool openAllSeries)
@@ -480,6 +504,8 @@ namespace BioGTK
         private MenuItem savePyramidalMenu;
         [Builder.Object]
         private MenuItem saveZarr;
+        [Builder.Object]
+        private MenuItem exportAcquisitionMetadata;
         [Builder.Object]
         private MenuItem saveQuPathProject;
         [Builder.Object]
@@ -1158,10 +1184,10 @@ namespace BioGTK
         protected void SetupHandlers()
         {
             openURLMenu.ButtonPressEvent += OpenURLMenu_ButtonPressEvent;
-            openImagesMenu.ButtonPressEvent += openImagesMenuClick;
-            openOMEImagesMenu.ButtonPressEvent += openOMEImagesMenuClick;
-            openOMESeriesMenu.ButtonPressEvent += openOMESeriesMenuClick;
-            openSeriesMenu.ButtonPressEvent += openSeriesMenuClick;
+            openImagesMenu.Activated += openImagesMenuClick;
+            openOMEImagesMenu.Activated += openOMEImagesMenuClick;
+            openOMESeriesMenu.Activated += openOMESeriesMenuClick;
+            openSeriesMenu.Activated += openSeriesMenuClick;
             openQuPathProject.ButtonPressEvent += openQuPathProjectMenuClick;
             addImagesToTabMenu.ButtonPressEvent += addImagesToTabMenuClick;
             addOMEImagesToTab.ButtonPressEvent += addOMEImagesToTabClick;
@@ -1175,6 +1201,7 @@ namespace BioGTK
             saveSeriesMenu.ButtonPressEvent += saveSeriesMenuClick;
             savePyramidalMenu.ButtonPressEvent += SavePyramidalMenu_ButtonPressEvent;
             saveZarr.ButtonPressEvent += SaveZarr_ButtonPressEvent;
+            exportAcquisitionMetadata.Activated += ExportAcquisitionMetadata_Activated;
             saveQuPathProject.ButtonPressEvent += saveQuPathProject_ButtonPressEvent;
             imagesToStack.ButtonPressEvent += imagesToStackClick;
             uploadImageMenu.ButtonPressEvent += UploadImageMenu_ButtonPressEvent;
@@ -1324,6 +1351,108 @@ namespace BioGTK
                 dialog.Title = "Zarr Export Failed";
                 dialog.Run();
                 dialog.Destroy();
+            }
+        }
+
+        private async void ExportAcquisitionMetadata_Activated(object? sender, EventArgs args)
+        {
+            BioImage image = ImageView.SelectedImage;
+            if (image == null)
+                return;
+
+            string stem = System.IO.Path.GetFileNameWithoutExtension(AcquisitionMetadataCsv.DatasetName(image));
+            if (stem.EndsWith(".ome", StringComparison.OrdinalIgnoreCase))
+                stem = stem[..^4];
+            using var chooser = new FileChooserDialog("Export Acquisition Metadata", this, FileChooserAction.Save,
+                "Cancel", ResponseType.Cancel, "Export", ResponseType.Accept);
+            chooser.CurrentName = string.IsNullOrWhiteSpace(stem) ? "acquisition-metadata.csv" : $"{stem}-acquisition.csv";
+            var filter = new FileFilter { Name = "CSV files" };
+            filter.AddPattern("*.csv");
+            chooser.AddFilter(filter);
+            if (chooser.Run() != (int)ResponseType.Accept)
+                return;
+
+            string path = chooser.Filename;
+            chooser.Hide();
+            if (!path.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
+                path += ".csv";
+
+            exportAcquisitionMetadata.Sensitive = false;
+            Exception? failure = null;
+            try
+            {
+                await ExportAcquisitionMetadataWithProgressAsync(image, path).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+
+            Application.Invoke((_, _) =>
+            {
+                if (Handle == IntPtr.Zero)
+                    return;
+                exportAcquisitionMetadata.Sensitive = true;
+                if (failure == null)
+                    return;
+
+                using var dialog = new MessageDialog(this, DialogFlags.Modal, MessageType.Error,
+                    ButtonsType.Ok, "{0}", failure.Message);
+                dialog.Title = "Acquisition Metadata Export Failed";
+                dialog.Run();
+                dialog.Destroy();
+            });
+        }
+
+        private static async Task ExportAcquisitionMetadataWithProgressAsync(BioImage image, string path)
+        {
+            using var cancellation = new CancellationTokenSource();
+            var cancellationLock = new object();
+            bool saving = true;
+            var token = cancellation.Token;
+            (long Rows, long? Total, bool Publishing)? csvProgress = null;
+            int runId = StartProgress("Export Acquisition Metadata", "Reading acquisition metadata…", () =>
+            {
+                lock (cancellationLock)
+                {
+                    if (saving)
+                        cancellation.Cancel();
+                }
+            }, () =>
+            {
+                lock (cancellationLock)
+                {
+                    if (token.IsCancellationRequested)
+                        return new ProgressState(null, "Canceling CSV export…");
+                    if (csvProgress is not { } current)
+                        return new ProgressState(null, "Reading acquisition metadata…");
+                    if (current.Publishing)
+                        return new ProgressState(100, $"Saving CSV · {current.Rows:N0} rows");
+
+                    if (current.Total is > 0)
+                    {
+                        double percent = Math.Min(99, 100d * current.Rows / current.Total.Value);
+                        return new ProgressState(percent, $"Writing CSV · {current.Rows:N0} of {current.Total.Value:N0} rows", "Writing CSV");
+                    }
+                    return new ProgressState(null, $"Writing CSV · {current.Rows:N0} rows");
+                }
+            });
+            try
+            {
+                await Task.Run(() => AcquisitionMetadataCsv.ExportAsync(image, path, token, update =>
+                {
+                    lock (cancellationLock)
+                        csvProgress = update;
+                })).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+            }
+            finally
+            {
+                lock (cancellationLock)
+                    saving = false;
+                StopProgress(runId);
             }
         }
 
@@ -1942,7 +2071,10 @@ namespace BioGTK
         /// It adds a new tab to the tab control
         /// 
         /// @param BioImage This is the image that you want to display.
-        public void AddTab(BioImage im, string? sourcePath = null)
+        public void AddTab(BioImage im, string? sourcePath = null) =>
+            AddTab(im, sourcePath, retryOnGtkThread: true);
+
+        private void AddTab(BioImage im, string? sourcePath, bool retryOnGtkThread)
         {
             
             try
@@ -1992,7 +2124,7 @@ namespace BioGTK
                     return false;
                 });
             }
-            catch (Exception e)
+            catch (Exception) when (retryOnGtkThread)
             {
                 BioLib.Recorder.Record("AddTab(" + (im?.file ?? string.Empty) + ", " + Q(sourcePath ?? string.Empty) + ");");
                 // Execute on UI thread
@@ -2153,105 +2285,88 @@ namespace BioGTK
        /// @return The response type of the dialog.
         protected async void openImagesMenuClick(object sender, EventArgs a)
         {
-            filechooser = new FileChooserDialog("Choose file to open", this, FileChooserAction.Open, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
-            filechooser.SelectMultiple = true;
-            if (filechooser.Run() != (int)ResponseType.Accept)
-                return;
-            string[] sts = filechooser.Filenames;
-            filechooser.Hide();
-            foreach (string item in sts)
-            {
-                StartProgress("Open File", "Opening");
-                try
-                {
-                    await FlushGtkEventsAsync();
-                    await OpenPyramidRootsAsTabsAsync(item);
-                }
-                finally
-                {
-                    StopProgress();
-                }
-            }
-            BioLib.Recorder.Record("BioImage.OpenAsync(" + StrArray(sts) + ", false, true, true);");
+            string[] opened = await OpenImageFilesAsync("Choose file to open", "Open File");
+            if (opened.Length > 0)
+                BioLib.Recorder.Record("BioImage.OpenAsync(" + StrArray(opened) + ", false, true, true);");
         }
-        /// It opens a file chooser dialog, and when the user selects a file, it opens the file and adds
-        /// it to the list of open images
-        /// 
-        /// @param sender The object that sent the event.
-        /// @param EventArgs The event arguments.
-        /// 
-        /// @return The response type of the dialog.
+
         protected async void openOMEImagesMenuClick(object sender, EventArgs a)
         {
-            filechooser = new FileChooserDialog("Choose OME file to open", this, FileChooserAction.Open, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
-            filechooser.SelectMultiple = true;
-            if (filechooser.Run() != (int)ResponseType.Accept)
-                return;
-            filechooser.Hide();
-            string[] sts = filechooser.Filenames;
-            foreach (string item in filechooser.Filenames)
-            {
-                StartProgress("Open OME", "Opening");
-                await OpenPyramidRootsAsTabsAsync(item);
-                StopProgress();
-            }
-            BioLib.Recorder.Record("BioImage.OpenAsync(" + StrArray(sts) + ", true, true, true);");
+            string[] opened = await OpenImageFilesAsync("Choose OME file to open", "Open OME");
+            if (opened.Length > 0)
+                BioLib.Recorder.Record("BioImage.OpenAsync(" + StrArray(opened) + ", true, true, true);");
         }
-        /// It opens a file chooser dialog, and when the user selects a file, it opens the file as a
-        /// BioImage, creates an ImageView for it, and adds the ImageView to the notebook
-        /// 
-        /// @param sender The object that sent the event.
-        /// @param EventArgs The event arguments.
-        /// 
-        /// @return A list of file names.
+
         protected async void openOMESeriesMenuClick(object sender, EventArgs a)
         {
-            filechooser = new FileChooserDialog("Choose OME Series file to open.", this, FileChooserAction.Open, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
-            filechooser.SelectMultiple = true;
-            if (filechooser.Run() != (int)ResponseType.Accept)
+            string[] opened = await OpenImageFilesAsync("Choose OME Series file to open.", "Open OME", openAllSeries: true);
+            if (opened.Length == 0)
                 return;
-            filechooser.Hide();
-            string[] sts = filechooser.Filenames;
-            foreach (string item in filechooser.Filenames)
+            await InvokeOnGtkThreadAsync(tabsView.ShowAll);
+            BioLib.Recorder.Record("BioImage.OpenAsync(" + StrArray(opened) + ", true, true, true);");
+        }
+
+        protected async void openSeriesMenuClick(object sender, EventArgs a)
+        {
+            string[] opened = await OpenImageFilesAsync("Choose series file to open", "Open OME Series", openAllSeries: true);
+            if (opened.Length == 0)
+                return;
+            await InvokeOnGtkThreadAsync(tabsView.Show);
+            BioLib.Recorder.Record("BioImage.ImportROIsCSV(" + StrArray(opened) + ");");
+        }
+
+        private async Task<string[]> OpenImageFilesAsync(string chooserTitle, string progressTitle, bool openAllSeries = false)
+        {
+            string[] files;
+            var chooser = new FileChooserDialog(chooserTitle, this, FileChooserAction.Open,
+                "Cancel", ResponseType.Cancel, "Open", ResponseType.Accept) { SelectMultiple = true };
+            try
             {
-                StartProgress("Open OME", "Opening");
+                if (chooser.Run() != (int)ResponseType.Accept)
+                    return Array.Empty<string>();
+                files = chooser.Filenames;
+            }
+            finally
+            {
+                chooser.Destroy();
+            }
+
+            var opened = new List<string>(files.Length);
+            foreach (string file in files)
+            {
+                Exception? failure = null;
+                StartProgress(progressTitle, "Opening");
                 try
                 {
-                    await OpenPyramidRootsAsTabsAsync(item, openAllSeries: true);
+                    if (!await OpenPyramidRootsAsTabsAsync(file, openAllSeries))
+                        throw new IOException("The image reader returned no image.");
+                    opened.Add(file);
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
                 }
                 finally
                 {
                     StopProgress();
                 }
+
+                if (failure != null)
+                {
+                    Console.Error.WriteLine($"Could not open '{file}': {failure}");
+                    await InvokeOnGtkThreadAsync(() =>
+                    {
+                        using var dialog = new MessageDialog(this, DialogFlags.Modal | DialogFlags.DestroyWithParent,
+                            MessageType.Error, ButtonsType.Ok, "Could not open {0}\n{1}", System.IO.Path.GetFileName(file), failure.Message);
+                        dialog.Title = "Open Image Failed";
+                        dialog.Run();
+                        dialog.Destroy();
+                    });
+                }
             }
-            tabsView.ShowAll();
-            BioLib.Recorder.Record("BioImage.OpenAsync(" + StrArray(sts) + ", true, true, true);");
-            
+            return opened.ToArray();
         }
-        /// It opens a file chooser dialog, and when the user selects a file, it opens the file as a
-        /// series of images, and adds each image to the notebook
-        /// 
-        /// @param sender The object that raised the event.
-        /// @param EventArgs The event arguments.
-        /// 
-        /// @return The response type of the dialog.
-        protected async void openSeriesMenuClick(object sender, EventArgs a)
-        {
-            filechooser = new FileChooserDialog("Choose series file to open", this, FileChooserAction.Open, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
-            filechooser.SelectMultiple = true;
-            if (filechooser.Run() != (int)ResponseType.Accept)
-                return;
-            filechooser.Hide();
-            string[] sts = filechooser.Filenames;
-            foreach (string item in filechooser.Filenames)
-            {
-                StartProgress("Open OME Series", "Opening");
-                await OpenPyramidRootsAsTabsAsync(item, openAllSeries: true);
-                StopProgress();
-            }
-            tabsView.Show();
-            BioLib.Recorder.Record("BioImage.ImportROIsCSV(" + StrArray(sts) + ");");
-        }
+
         private async void openQuPathProjectMenuClick(object sender, EventArgs a)
         {
             filechooser = new FileChooserDialog("Choose QuPath project file to open", this, FileChooserAction.Open, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
@@ -2355,9 +2470,13 @@ namespace BioGTK
         private static int progressRunId;
         private static Progress progress;
 
-        private static string FormatProgressTiming(TimeSpan elapsed, double percent, TimeSpan? eta, bool isPhaseEstimate)
+        private readonly record struct ProgressState(double? Percent, string Status, string? Phase = null);
+
+        private static string FormatProgressTiming(TimeSpan elapsed, double? percent, TimeSpan? eta, bool isPhaseEstimate)
         {
             string elapsedText = $"Elapsed: {FormatDuration(elapsed)}";
+            if (!percent.HasValue)
+                return elapsedText;
             if (percent >= 100)
                 return $"{elapsedText}   Finishing…";
             if (!eta.HasValue)
@@ -2372,7 +2491,7 @@ namespace BioGTK
             return span.ToString(@"mm\:ss");
         }
 
-        private static string GetMeasuredProgressPhase(string status)
+        private static string? GetMeasuredProgressPhase(string status)
         {
             // These statuses accompany counted work, so the ETA can use
             // the current phase's rate once it has enough observations.
@@ -2388,11 +2507,15 @@ namespace BioGTK
 
             return null;
         }
-        private static void StartProgress(string titl, string status, System.Action? requestCancel = null)
+        private static int StartProgress(string title, string status, System.Action? requestCancel = null,
+            Func<ProgressState>? readProgress = null)
         {
             int runId = Interlocked.Increment(ref progressRunId);
-            BioImage.Progress = 0;
-            BioImage.Status = status;
+            if (readProgress == null)
+            {
+                BioImage.Progress = 0;
+                BioImage.Status = status;
+            }
             var stopwatch = Stopwatch.StartNew();
             var timing = new ProgressEta();
             Gtk.Application.Invoke(delegate
@@ -2400,9 +2523,10 @@ namespace BioGTK
                 if (runId != Volatile.Read(ref progressRunId))
                     return;
 
-                progress.Title = titl;
+                progress.Title = title;
                 progress.SetCancellation(requestCancel);
-                progress.UpdateSnapshot(0, status, FormatProgressTiming(TimeSpan.Zero, 0, null, false));
+                var initial = readProgress?.Invoke() ?? new ProgressState(0, status);
+                progress.UpdateSnapshot(initial.Percent, initial.Status, FormatProgressTiming(TimeSpan.Zero, initial.Percent, null, false));
                 progress.ShowAll();
 
                 GLib.Timeout.Add(250, () =>
@@ -2410,18 +2534,25 @@ namespace BioGTK
                     if (runId != Volatile.Read(ref progressRunId))
                         return false;
 
-                    double percent = Volatile.Read(ref BioImage.Progress);
-                    string currentStatus = BioImage.Status;
-                    if (string.IsNullOrEmpty(currentStatus))
-                        currentStatus = status;
-                    if (!double.IsFinite(percent))
-                        percent = 0;
+                    var current = readProgress?.Invoke() ?? ReadImageProgress();
                     TimeSpan elapsed = stopwatch.Elapsed;
-                    var (eta, isPhaseEstimate) = timing.Update(elapsed.TotalSeconds, percent, GetMeasuredProgressPhase(currentStatus));
-                    progress.UpdateSnapshot(percent, currentStatus, FormatProgressTiming(elapsed, percent, eta, isPhaseEstimate));
+                    var (eta, isPhaseEstimate) = current.Percent is double percent
+                        ? timing.Update(elapsed.TotalSeconds, percent, current.Phase) : (null, false);
+                    progress.UpdateSnapshot(current.Percent, current.Status,
+                        FormatProgressTiming(elapsed, current.Percent, eta, isPhaseEstimate));
                     return true;
                 });
             });
+            return runId;
+
+            ProgressState ReadImageProgress()
+            {
+                double percent = Volatile.Read(ref BioImage.Progress);
+                string currentStatus = BioImage.Status;
+                if (string.IsNullOrEmpty(currentStatus))
+                    currentStatus = status;
+                return new ProgressState(double.IsFinite(percent) ? percent : 0, currentStatus, GetMeasuredProgressPhase(currentStatus));
+            }
         }
 
         private static async Task FlushGtkEventsAsync()
@@ -2434,9 +2565,17 @@ namespace BioGTK
                 Gtk.Application.RunIteration(false);
         }
 
-        private static void StopProgress()
+        private static void StopProgress(int? expectedRun = null)
         {
-            int runId = Interlocked.Increment(ref progressRunId);
+            int runId;
+            if (expectedRun is int expected)
+            {
+                runId = unchecked(expected + 1);
+                if (Interlocked.CompareExchange(ref progressRunId, runId, expected) != expected)
+                    return;
+            }
+            else
+                runId = Interlocked.Increment(ref progressRunId);
             Gtk.Application.Invoke(delegate
             {
                 if (runId != Volatile.Read(ref progressRunId))

@@ -19,7 +19,11 @@ namespace BioGTK
             if (image == null || string.IsNullOrWhiteSpace(zarrDir))
                 return;
 
-            var omeroNode = CreateRgbDisplayMetadata(image);
+            AddRgbDisplayMetadata(zarrDir, CreateRgbDisplayMetadata(image));
+        }
+
+        internal static void AddRgbDisplayMetadata(string zarrDir, JsonObject omeroNode)
+        {
             if (omeroNode["channels"] is not JsonArray { Count: > 1 })
                 return;
 
@@ -29,18 +33,26 @@ namespace BioGTK
             PatchRootMetadata(Path.Combine(zarrDir, ".zattrs"), omeroNode, false);
         }
 
-        public static JsonObject CreateRgbDisplayMetadata(BioImage image)
+        public static JsonObject CreateRgbDisplayMetadata(BioImage image) => CreateRgbDisplayMetadata(image, null);
+
+        internal static JsonObject CreateRgbDisplayMetadata(BioImage image, System.Collections.Generic.Dictionary<string, object>? camera)
         {
             var pixelFormat = GetSourcePixelFormat(image);
             bool interleavedRgb = IsInterleavedRgb(pixelFormat);
             string[]? cameraNames = null;
             int samples = 1;
-            if (Zarr.TryGetCameraLayout(image, out _, out int cameraSamples, out string[] labels))
+            if (camera?.GetValueOrDefault("cameraChannelNames") is string[] exportedNames &&
+                camera.GetValueOrDefault("samplesPerChannel") is int exportedSamples)
+            {
+                cameraNames = exportedNames;
+                samples = exportedSamples;
+            }
+            else if (Zarr.TryGetCameraLayout(image, out _, out int cameraSamples, out string[] labels))
             {
                 cameraNames = labels;
                 samples = cameraSamples;
             }
-            else if (PackedZarrRgb.IsPacked(image))
+            else if (PackedZarrRgb.IsPacked(image) || interleavedRgb && image.SizeC > 1)
             {
                 cameraNames = image.Channels.Take(image.SizeC).Select(channel => channel.Name).ToArray();
                 samples = PackedZarrRgb.SamplesPerChannel;

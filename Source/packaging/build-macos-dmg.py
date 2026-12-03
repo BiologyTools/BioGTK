@@ -17,6 +17,7 @@ PACKAGING = Path(__file__).resolve().parent
 REPO = PACKAGING.parent.parent
 APP_PROJECT = REPO.parent.parent / "BioGTKApp/BioGTKApp/BioGTKApp/BioGTKApp.csproj"
 APP_NAME = "BioGTKApp"
+IKVM_MANAGED_ASSEMBLIES = ("IKVM.Java.dll", "IKVM.Runtime.dll", "IKVM.CoreLib.dll")
 MACH_O_ARCHITECTURES = {"arm64": "arm64", "x64": "x86_64"}
 GTK_LIBRARIES = (
     "libglib-2.0.0.dylib", "libgobject-2.0.0.dylib", "libgio-2.0.0.dylib",
@@ -24,6 +25,7 @@ GTK_LIBRARIES = (
     "libpangocairo-1.0.0.dylib", "libgdk_pixbuf-2.0.dylib",
     "libgdk-3.0.dylib", "libgtk-3.0.dylib",
 )
+OPENSLIDE_LIBRARY = "libopenslide.1.dylib"
 MACH_O_MAGIC = {
     bytes.fromhex(magic) for magic in
     ("feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca")
@@ -120,17 +122,41 @@ def require_architecture(binary, architecture):
         raise ValueError(f"Missing {architecture} slice: {binary}")
 
 
+def use_compatible_ikvm_runtime(publish, deps_path, assets_path):
+    deps = json.loads(deps_path.read_text(encoding="utf-8"))
+    package = "IKVM11/8.15.5"
+    target = deps["targets"][deps["runtimeTarget"]["name"]]
+    if package not in target:
+        return deps
+
+    # This package's macOS net6.0 runtime has the Java 11 NIO bridge that Bio-Formats uses.
+    assets = json.loads(assets_path.read_text(encoding="utf-8"))
+    package_path = assets["libraries"][package]["path"]
+    runtime = target[package]["runtime"]
+    for name in IKVM_MANAGED_ASSEMBLIES:
+        old_path = f"runtimes/osx/lib/net8.0/{name}"
+        new_path = f"runtimes/osx/lib/net6.0/{name}"
+        source = next((Path(folder) / package_path / new_path for folder in assets["packageFolders"]
+                       if (Path(folder) / package_path / new_path).is_file()), None)
+        if source is None:
+            raise FileNotFoundError(f"Missing {new_path} in the restored {package} package")
+        shutil.copyfile(source, publish / name)
+        (publish / source.with_suffix(".pdb").name).unlink(missing_ok=True)
+        runtime[new_path] = runtime.pop(old_path)
+    deps_path.write_text(json.dumps(deps, indent=2) + "\n", encoding="utf-8")
+    return deps
+
+
 def verify_ikvm_runtime(publish, deps, rid):
     target = deps["targets"][deps["runtimeTarget"]["name"]]
-    java_assemblies = {"IKVM.Java.dll", "IKVM.Runtime.dll", "IKVM.CoreLib.dll"}
+    java_assemblies = set(IKVM_MANAGED_ASSEMBLIES)
     for package, assets in target.items():
         if package.startswith("IKVM11/"):
             java_assemblies.difference_update(Path(asset).name for asset in assets.get("runtime", {}))
     if java_assemblies or any(package.startswith("IKVM/") for package in target):
         raise ValueError("Bio-Formats requires the complete IKVM11 managed runtime in the macOS app")
 
-    for name in ("IKVM.Java.dll", "IKVM.Runtime.dll", "IKVM.CoreLib.dll",
-                 f"ikvm/{rid}/bin/libjvm.dylib", f"ikvm/{rid}/bin/libnio.dylib"):
+    for name in (*IKVM_MANAGED_ASSEMBLIES, f"ikvm/{rid}/bin/libjvm.dylib", f"ikvm/{rid}/bin/libnio.dylib"):
         if not (publish / name).is_file():
             raise ValueError(f"Publish is missing {name}")
 
@@ -257,6 +283,7 @@ class GtkBundle:
                 source = source.with_name("libgdk_pixbuf-2.0.0.dylib")
             self.copy_binary(source, name)
 
+        self.copy_binary(self.prefix / "lib" / OPENSLIDE_LIBRARY, OPENSLIDE_LIBRARY)
         self.copy_module_cache("gdk-pixbuf", "lib/gdk-pixbuf-2.0/*/loaders/*",
                                "gdk-pixbuf-query-loaders", "loaders.cache")
         self.copy_module_cache("gtk+3", "lib/gtk-3.0/*/immodules/*",
@@ -406,7 +433,10 @@ def build(args, gtk_prefix):
                          "macro-functions.txt", "macro-commands.csv"):
             if not (publish / required).is_file():
                 raise ValueError(f"Publish is missing {required}")
-        deps = json.loads((publish / f"{APP_NAME}.deps.json").read_text(encoding="utf-8"))
+        deps = use_compatible_ikvm_runtime(
+            publish, publish / f"{APP_NAME}.deps.json",
+            work / "artifacts" / "obj" / args.app_project.stem / "project.assets.json",
+        )
         verify_ikvm_runtime(publish, deps, rid)
         configure_imagej_dialogs(publish, args, architecture)
 
