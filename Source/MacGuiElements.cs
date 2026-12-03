@@ -14,6 +14,7 @@ namespace BioGTK
     {
         private const string ApplicationServices = "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices";
         private const string CoreFoundation = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+        private const string CoreGraphics = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
         private const uint Utf8 = 0x08000100;
         private const uint PointValue = 1;
         private const uint SizeValue = 2;
@@ -25,6 +26,20 @@ namespace BioGTK
 
             throw new InvalidOperationException(GuiAutomation.MacAccessibilityAccessMessage);
         }
+
+        internal static void RequestInputMonitoringIfNeeded()
+        {
+            if (!CGPreflightListenEventAccess())
+                CGRequestListenEventAccess();
+        }
+
+        [DllImport(CoreGraphics)]
+        [return: MarshalAs(UnmanagedType.U1)]
+        private static extern bool CGPreflightListenEventAccess();
+
+        [DllImport(CoreGraphics)]
+        [return: MarshalAs(UnmanagedType.U1)]
+        private static extern bool CGRequestListenEventAccess();
 
         internal static GuiElementTarget? Capture(short x, short y, bool wheel = false)
         {

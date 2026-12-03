@@ -41,6 +41,23 @@ namespace BioGTK
         public static Automation Automation { get; } = GtkAutomation.Create();
         public static GuiAutomation GuiAutomation { get; } = new GuiAutomation();
         static bool useGPU = true, useVips = false, useImageSharp = false;
+
+        static App()
+        {
+            if (!AppStorage.IsPackagedMacApp || Environment.ProcessPath is not { } executable)
+                return;
+
+            const string library = "libopenslide.1.dylib";
+            string bundled = System.IO.Path.GetFullPath(System.IO.Path.Combine(
+                System.IO.Path.GetDirectoryName(executable)!, "..", "Frameworks", "Gtk", library));
+            if (!System.IO.File.Exists(bundled))
+                return;
+
+            // OpenSlideGTK requests an architecture-specific Homebrew path.
+            var handle = new Lazy<IntPtr>(() => NativeLibrary.Load(bundled));
+            NativeLibrary.SetDllImportResolver(typeof(OpenSlideImage).Assembly,
+                (name, _, _) => System.IO.Path.GetFileName(name) == library ? handle.Value : IntPtr.Zero);
+        }
         public static bool UseGPU
         {
             get

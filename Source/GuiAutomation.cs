@@ -50,7 +50,7 @@ namespace BioGTK
         public Task<GuiRecording> RecordAsync() => RecordAsync(CancellationToken.None);
 
         internal Task<GuiRecording> RecordAsync(CancellationToken stopToken, Func<StopPress?>? getStopPress = null,
-            bool promptUserIfDisabled = false) =>
+            bool promptUserIfDisabled = false, TaskCompletionSource? inputReady = null) =>
             WithHookAsync(async (hook, run, token) =>
         {
             var events = new List<(GuiInput Input, Task<GuiElementTarget?>? Target, long Timestamp, WaylandPointerMotion.EventTime? NativeTime)>();
@@ -180,6 +180,7 @@ namespace BioGTK
                 if (hookProvider == null)
                     initialFocus = Task.Run(CaptureFocusedTarget);
                 enabled.TrySetResult();
+                inputReady?.TrySetResult();
             };
             Task running = run();
             if (await Task.WhenAny(running, enabled.Task).ConfigureAwait(false) == enabled.Task)
@@ -189,6 +190,12 @@ namespace BioGTK
                     hook.Stop();
             }
             await running.ConfigureAwait(false);
+            if (!token.IsCancellationRequested && !stopKeyPressed)
+            {
+                throw new InvalidOperationException(enabled.Task.IsCompleted
+                    ? "The desktop input hook stopped before recording was finished."
+                    : "The desktop input hook stopped before recording began.");
+            }
             StopMotion();
             long motionCutoff = Math.Min(Interlocked.Read(ref motionStoppedAt), nativeStopKeyAt);
             waylandMotion?.Read(motionStartedAt, motionCutoff);
@@ -234,7 +241,7 @@ namespace BioGTK
                 captured.Add(entry.Input with { Milliseconds = milliseconds, Target = target });
             }
             return new GuiRecording(captured);
-        }, stopToken, promptUserIfDisabled);
+        }, stopToken, promptUserIfDisabled, cancelOnHookExit: false);
 
         internal sealed record StopPress(long Timestamp, int X, int Y, int Width, int Height, int Scale)
         {
@@ -450,7 +457,7 @@ namespace BioGTK
         }
 
         private async Task<T> WithHookAsync<T>(Func<SimpleGlobalHook, Func<Task>, CancellationToken, Task<T>> operation,
-            CancellationToken stopToken = default, bool promptUserIfDisabled = false)
+            CancellationToken stopToken = default, bool promptUserIfDisabled = false, bool cancelOnHookExit = true)
         {
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
             lock (sync)
@@ -503,8 +510,9 @@ namespace BioGTK
                 {
                     var started = hook.RunAsync(GlobalHookType.All, true);
                     running = started;
-                    _ = started.ContinueWith(_ => RequestStop(), CancellationToken.None,
-                        TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                    if (cancelOnHookExit)
+                        _ = started.ContinueWith(_ => RequestStop(), CancellationToken.None,
+                            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                     return started;
                 }
 
@@ -534,6 +542,9 @@ namespace BioGTK
             }
             catch (HookException ex) when (GetMacInputError(ex.Result) is { } detail)
             {
+                if (OperatingSystem.IsMacOS() && hookProvider == null && promptUserIfDisabled &&
+                    ex.Result == UioHookResult.ErrorCreateEventPort)
+                    MacGuiElements.RequestInputMonitoringIfNeeded();
                 throw new InvalidOperationException(detail, ex);
             }
             catch (HookException ex) when (OperatingSystem.IsLinux() && hookProvider == null)
@@ -645,7 +656,7 @@ namespace BioGTK
             UioHookResult.ErrorAxApiDisabled => MacAccessibilityAccessMessage,
             UioHookResult.ErrorAxApiRevoked => "BioGTK lost Accessibility access. " + MacAccessibilityAccessMessage,
             UioHookResult.ErrorCreateEventPort =>
-                "macOS could not start the desktop input hook. Open BioGTK from Finder in your desktop session and check its Accessibility access.",
+                "macOS could not start the desktop input hook. Open BioGTK from Finder and check Accessibility and Input Monitoring under System Settings → Privacy & Security.",
             _ => null
         };
     }
