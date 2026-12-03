@@ -32,13 +32,15 @@ def create_images(folder):
             ("Plain stack.tif", "1000,2000"), ("Åperio slide.svs", "pyramid"))
 
 
-def verify(app, slide=None):
+def verify(app, slide=None, czi=None):
     executable = app / "Contents/MacOS/BioGTKApp"
     with tempfile.TemporaryDirectory(prefix="biogtk-open-images-") as temp:
         work = Path(temp)
         checks = create_images(work)
         if slide is not None:
             checks += ((slide, "svs"),)
+        if czi is not None:
+            checks += ((czi, "czi"),)
         probe = work / "probe"
         probe.mkdir()
         shutil.copyfile(Path(__file__).with_name("StartupHook.cs"), probe / "StartupHook.cs")
@@ -65,4 +67,6 @@ def verify(app, slide=None):
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else None)
+    verify(Path(sys.argv[1]).resolve(),
+           Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else None,
+           Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else None)

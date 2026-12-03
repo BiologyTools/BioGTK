@@ -413,15 +413,39 @@ namespace BioGTK
         {
             file = ZarrSource.Resolve(file);
             List<BioImage> roots = await CollectPyramidRootsInBackgroundAsync(file, openAllSeries);
-            for (int series = 0; series < roots.Count; series++)
+            if (roots.Count == 0)
+                return false;
+
+            await InvokeOnGtkThreadAsync(() =>
             {
-                BioImage im = roots[series];
-                if (roots.Count > 1)
-                    im.Rename(GetSeriesDisplayName(file, series, roots.Count));
-                Images.AddImage(im);
-                AddTab(im, file);
-            }
-            return roots.Count > 0;
+                for (int series = 0; series < roots.Count; series++)
+                {
+                    BioImage im = roots[series];
+                    if (roots.Count > 1)
+                        im.Rename(GetSeriesDisplayName(file, series, roots.Count));
+                    Images.AddImage(im);
+                    AddTab(im, file, retryOnGtkThread: false);
+                }
+            });
+            return true;
+        }
+
+        private static Task InvokeOnGtkThreadAsync(System.Action action)
+        {
+            var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Gtk.Application.Invoke((_, _) =>
+            {
+                try
+                {
+                    action();
+                    completed.SetResult();
+                }
+                catch (Exception ex)
+                {
+                    completed.SetException(ex);
+                }
+            });
+            return completed.Task;
         }
 
         private Task<List<BioImage>> CollectPyramidRootsInBackgroundAsync(string file, bool openAllSeries)
@@ -1158,10 +1182,10 @@ namespace BioGTK
         protected void SetupHandlers()
         {
             openURLMenu.ButtonPressEvent += OpenURLMenu_ButtonPressEvent;
-            openImagesMenu.ButtonPressEvent += openImagesMenuClick;
-            openOMEImagesMenu.ButtonPressEvent += openOMEImagesMenuClick;
-            openOMESeriesMenu.ButtonPressEvent += openOMESeriesMenuClick;
-            openSeriesMenu.ButtonPressEvent += openSeriesMenuClick;
+            openImagesMenu.Activated += openImagesMenuClick;
+            openOMEImagesMenu.Activated += openOMEImagesMenuClick;
+            openOMESeriesMenu.Activated += openOMESeriesMenuClick;
+            openSeriesMenu.Activated += openSeriesMenuClick;
             openQuPathProject.ButtonPressEvent += openQuPathProjectMenuClick;
             addImagesToTabMenu.ButtonPressEvent += addImagesToTabMenuClick;
             addOMEImagesToTab.ButtonPressEvent += addOMEImagesToTabClick;
@@ -1942,7 +1966,10 @@ namespace BioGTK
         /// It adds a new tab to the tab control
         /// 
         /// @param BioImage This is the image that you want to display.
-        public void AddTab(BioImage im, string? sourcePath = null)
+        public void AddTab(BioImage im, string? sourcePath = null) =>
+            AddTab(im, sourcePath, retryOnGtkThread: true);
+
+        private void AddTab(BioImage im, string? sourcePath, bool retryOnGtkThread)
         {
             
             try
@@ -1992,7 +2019,7 @@ namespace BioGTK
                     return false;
                 });
             }
-            catch (Exception e)
+            catch (Exception) when (retryOnGtkThread)
             {
                 BioLib.Recorder.Record("AddTab(" + (im?.file ?? string.Empty) + ", " + Q(sourcePath ?? string.Empty) + ");");
                 // Execute on UI thread
@@ -2153,105 +2180,88 @@ namespace BioGTK
        /// @return The response type of the dialog.
         protected async void openImagesMenuClick(object sender, EventArgs a)
         {
-            filechooser = new FileChooserDialog("Choose file to open", this, FileChooserAction.Open, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
-            filechooser.SelectMultiple = true;
-            if (filechooser.Run() != (int)ResponseType.Accept)
-                return;
-            string[] sts = filechooser.Filenames;
-            filechooser.Hide();
-            foreach (string item in sts)
-            {
-                StartProgress("Open File", "Opening");
-                try
-                {
-                    await FlushGtkEventsAsync();
-                    await OpenPyramidRootsAsTabsAsync(item);
-                }
-                finally
-                {
-                    StopProgress();
-                }
-            }
-            BioLib.Recorder.Record("BioImage.OpenAsync(" + StrArray(sts) + ", false, true, true);");
+            string[] opened = await OpenImageFilesAsync("Choose file to open", "Open File");
+            if (opened.Length > 0)
+                BioLib.Recorder.Record("BioImage.OpenAsync(" + StrArray(opened) + ", false, true, true);");
         }
-        /// It opens a file chooser dialog, and when the user selects a file, it opens the file and adds
-        /// it to the list of open images
-        /// 
-        /// @param sender The object that sent the event.
-        /// @param EventArgs The event arguments.
-        /// 
-        /// @return The response type of the dialog.
+
         protected async void openOMEImagesMenuClick(object sender, EventArgs a)
         {
-            filechooser = new FileChooserDialog("Choose OME file to open", this, FileChooserAction.Open, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
-            filechooser.SelectMultiple = true;
-            if (filechooser.Run() != (int)ResponseType.Accept)
-                return;
-            filechooser.Hide();
-            string[] sts = filechooser.Filenames;
-            foreach (string item in filechooser.Filenames)
-            {
-                StartProgress("Open OME", "Opening");
-                await OpenPyramidRootsAsTabsAsync(item);
-                StopProgress();
-            }
-            BioLib.Recorder.Record("BioImage.OpenAsync(" + StrArray(sts) + ", true, true, true);");
+            string[] opened = await OpenImageFilesAsync("Choose OME file to open", "Open OME");
+            if (opened.Length > 0)
+                BioLib.Recorder.Record("BioImage.OpenAsync(" + StrArray(opened) + ", true, true, true);");
         }
-        /// It opens a file chooser dialog, and when the user selects a file, it opens the file as a
-        /// BioImage, creates an ImageView for it, and adds the ImageView to the notebook
-        /// 
-        /// @param sender The object that sent the event.
-        /// @param EventArgs The event arguments.
-        /// 
-        /// @return A list of file names.
+
         protected async void openOMESeriesMenuClick(object sender, EventArgs a)
         {
-            filechooser = new FileChooserDialog("Choose OME Series file to open.", this, FileChooserAction.Open, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
-            filechooser.SelectMultiple = true;
-            if (filechooser.Run() != (int)ResponseType.Accept)
+            string[] opened = await OpenImageFilesAsync("Choose OME Series file to open.", "Open OME", openAllSeries: true);
+            if (opened.Length == 0)
                 return;
-            filechooser.Hide();
-            string[] sts = filechooser.Filenames;
-            foreach (string item in filechooser.Filenames)
+            await InvokeOnGtkThreadAsync(tabsView.ShowAll);
+            BioLib.Recorder.Record("BioImage.OpenAsync(" + StrArray(opened) + ", true, true, true);");
+        }
+
+        protected async void openSeriesMenuClick(object sender, EventArgs a)
+        {
+            string[] opened = await OpenImageFilesAsync("Choose series file to open", "Open OME Series", openAllSeries: true);
+            if (opened.Length == 0)
+                return;
+            await InvokeOnGtkThreadAsync(tabsView.Show);
+            BioLib.Recorder.Record("BioImage.ImportROIsCSV(" + StrArray(opened) + ");");
+        }
+
+        private async Task<string[]> OpenImageFilesAsync(string chooserTitle, string progressTitle, bool openAllSeries = false)
+        {
+            string[] files;
+            var chooser = new FileChooserDialog(chooserTitle, this, FileChooserAction.Open,
+                "Cancel", ResponseType.Cancel, "Open", ResponseType.Accept) { SelectMultiple = true };
+            try
             {
-                StartProgress("Open OME", "Opening");
+                if (chooser.Run() != (int)ResponseType.Accept)
+                    return Array.Empty<string>();
+                files = chooser.Filenames;
+            }
+            finally
+            {
+                chooser.Destroy();
+            }
+
+            var opened = new List<string>(files.Length);
+            foreach (string file in files)
+            {
+                Exception? failure = null;
+                StartProgress(progressTitle, "Opening");
                 try
                 {
-                    await OpenPyramidRootsAsTabsAsync(item, openAllSeries: true);
+                    if (!await OpenPyramidRootsAsTabsAsync(file, openAllSeries))
+                        throw new IOException("The image reader returned no image.");
+                    opened.Add(file);
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
                 }
                 finally
                 {
                     StopProgress();
                 }
+
+                if (failure != null)
+                {
+                    Console.Error.WriteLine($"Could not open '{file}': {failure}");
+                    await InvokeOnGtkThreadAsync(() =>
+                    {
+                        using var dialog = new MessageDialog(this, DialogFlags.Modal | DialogFlags.DestroyWithParent,
+                            MessageType.Error, ButtonsType.Ok, "Could not open {0}\n{1}", System.IO.Path.GetFileName(file), failure.Message);
+                        dialog.Title = "Open Image Failed";
+                        dialog.Run();
+                        dialog.Destroy();
+                    });
+                }
             }
-            tabsView.ShowAll();
-            BioLib.Recorder.Record("BioImage.OpenAsync(" + StrArray(sts) + ", true, true, true);");
-            
+            return opened.ToArray();
         }
-        /// It opens a file chooser dialog, and when the user selects a file, it opens the file as a
-        /// series of images, and adds each image to the notebook
-        /// 
-        /// @param sender The object that raised the event.
-        /// @param EventArgs The event arguments.
-        /// 
-        /// @return The response type of the dialog.
-        protected async void openSeriesMenuClick(object sender, EventArgs a)
-        {
-            filechooser = new FileChooserDialog("Choose series file to open", this, FileChooserAction.Open, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
-            filechooser.SelectMultiple = true;
-            if (filechooser.Run() != (int)ResponseType.Accept)
-                return;
-            filechooser.Hide();
-            string[] sts = filechooser.Filenames;
-            foreach (string item in filechooser.Filenames)
-            {
-                StartProgress("Open OME Series", "Opening");
-                await OpenPyramidRootsAsTabsAsync(item, openAllSeries: true);
-                StopProgress();
-            }
-            tabsView.Show();
-            BioLib.Recorder.Record("BioImage.ImportROIsCSV(" + StrArray(sts) + ");");
-        }
+
         private async void openQuPathProjectMenuClick(object sender, EventArgs a)
         {
             filechooser = new FileChooserDialog("Choose QuPath project file to open", this, FileChooserAction.Open, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);

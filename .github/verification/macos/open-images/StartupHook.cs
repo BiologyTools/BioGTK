@@ -8,15 +8,88 @@ internal static class StartupHook
 {
     public static void Initialize()
     {
-        var gtk = Assembly.Load("GtkSharp").GetType("Gtk.Application", true)!;
-        gtk.GetMethod("Init", Type.EmptyTypes)!.Invoke(null, null);
-        var biogtk = Assembly.Load("BioGTK");
-        var nodeType = biogtk.GetType("BioGTK.NodeView", true)!;
-        var node = nodeType.GetMethod("Create")!.Invoke(null, new object[] { Array.Empty<string>() })!;
-        nodeType.GetMethod("Show", Type.EmptyTypes)!.Invoke(node, null);
-        var invoke = gtk.GetMethod("Invoke", new[] { typeof(EventHandler) })!;
-        invoke.Invoke(null, new object[] { new EventHandler(async (_, _) => await OpenImage(biogtk)) });
-        gtk.GetMethod("Run", Type.EmptyTypes)!.Invoke(null, null);
+        var gtk = Assembly.Load("GtkSharp");
+        var windows = gtk.GetType("Gtk.Window", true)!.GetMethod("ListToplevels", Type.EmptyTypes)!;
+        RegisterPoll(() =>
+        {
+            foreach (object window in (IEnumerable)windows.Invoke(null, null)!)
+            {
+                var type = window.GetType();
+                if (Equals(type.GetProperty("Title")!.GetValue(window), "BioGTK - NodeView") &&
+                    type.GetProperty("Visible")!.GetValue(window) is true)
+                {
+                    _ = OpenImage(Assembly.Load("BioGTK"));
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
+
+    private static void RegisterPoll(Func<bool> poll)
+    {
+        var timeout = Assembly.Load("GLibSharp").GetType("GLib.Timeout", true)!;
+        var add = Array.Find(timeout.GetMethods(), method => method.Name == "Add" &&
+            method.GetParameters().Length == 2 && method.GetParameters()[0].ParameterType == typeof(uint))!;
+        var handler = Delegate.CreateDelegate(add.GetParameters()[1].ParameterType, poll.Target, poll.Method);
+        add.Invoke(null, new object[] { 100u, handler });
+    }
+
+    private static Task OpenFromFileMenu(object tabs, string path)
+    {
+        var gtk = Assembly.Load("GtkSharp");
+        var windows = gtk.GetType("Gtk.Window", true)!.GetMethod("ListToplevels", Type.EmptyTypes)!;
+        var chooser = gtk.GetType("Gtk.FileChooserDialog", true)!;
+        var message = gtk.GetType("Gtk.MessageDialog", true)!;
+        var responseType = gtk.GetType("Gtk.ResponseType", true)!;
+        var viewers = tabs.GetType().GetMethod("GetViewerCount", Type.EmptyTypes)!;
+        int originalViewers = (int)viewers.Invoke(tabs, null)!;
+        object accept = Enum.Parse(responseType, "Accept");
+
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var expires = DateTime.UtcNow.AddSeconds(35);
+        bool selected = false;
+        bool Poll()
+        {
+            try
+            {
+                if (DateTime.UtcNow > expires)
+                    throw new TimeoutException($"The File menu did not open '{Path.GetFileName(path)}'.");
+                foreach (object window in (IEnumerable)windows.Invoke(null, null)!)
+                {
+                    if (window.GetType().GetProperty("Visible")!.GetValue(window) is not true)
+                        continue;
+                    if (message.IsInstanceOfType(window) &&
+                        Equals(window.GetType().GetProperty("Title")!.GetValue(window), "Open Image Failed"))
+                        throw new IOException((string?)message.GetProperty("Text")!.GetValue(window));
+                    if (selected || !chooser.IsInstanceOfType(window))
+                        continue;
+                    if (!Array.Exists((string[])chooser.GetProperty("Filenames")!.GetValue(window)!, name => name == path))
+                    {
+                        chooser.GetMethod("SetFilename", new[] { typeof(string) })!.Invoke(window, new object[] { path });
+                        continue;
+                    }
+                    selected = true;
+                    chooser.GetMethod("Respond", new[] { responseType })!.Invoke(window, new[] { accept });
+                }
+                if (!selected || (int)viewers.Invoke(tabs, null)! <= originalViewers)
+                    return true;
+
+                completed.TrySetResult();
+            }
+            catch (Exception error)
+            {
+                completed.TrySetException(error);
+            }
+            return false;
+        }
+
+        string menu = path.EndsWith(".ome.tif", StringComparison.OrdinalIgnoreCase) ? "openOMEImagesMenu" : "openImagesMenu";
+        var item = tabs.GetType().GetField(menu, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(tabs)!;
+        tabs.GetType().GetMethod("ShowAll", Type.EmptyTypes)!.Invoke(tabs, null);
+        RegisterPoll(Poll);
+        item.GetType().GetMethod("Activate", Type.EmptyTypes)!.Invoke(item, null);
+        return completed.Task;
     }
 
     private static async Task OpenImage(Assembly biogtk)
@@ -29,10 +102,7 @@ internal static class StartupHook
             var app = biogtk.GetType("BioGTK.App", true)!;
             var tabs = app.GetField("tabsView", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)!
                 .GetValue(null)!;
-            var method = tabs.GetType().GetMethod("OpenPyramidRootsAsTabsAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            var task = (Task<bool>)method.Invoke(tabs, new object[] { path, false })!;
-            if (!await task)
-                throw new IOException($"No image opened for '{path}'.");
+            await OpenFromFileMenu(tabs, path);
 
             var view = biogtk.GetType("BioGTK.ImageView", true)!;
             var image = view.GetProperty("SelectedImage", BindingFlags.Static | BindingFlags.Public)!
@@ -54,6 +124,18 @@ internal static class StartupHook
                 if (expected == "svs" && type.GetProperty("OpenSlideBase")!.GetValue(image) is null)
                     throw new InvalidOperationException("The JPEG Aperio sample did not use bundled OpenSlide.");
                 Console.WriteLine($"Decoded {pixels.Length} slide preview bytes.");
+            }
+            else if (expected == "czi")
+            {
+                int channels = (int)type.GetProperty("SizeC")!.GetValue(image)!;
+                int frames = (int)type.GetProperty("SizeT")!.GetValue(image)!;
+                var buffers = (IList)type.GetField("Buffers")!.GetValue(image)!;
+                if (depth != 5 || channels != 2 || frames != 3 || buffers.Count != 30)
+                    throw new InvalidOperationException($"Unexpected CZI stack Z={depth}, C={channels}, T={frames}, {buffers.Count} buffers.");
+                var bitmap = buffers[0]!;
+                var pixels = (byte[])bitmap.GetType().GetProperty("Bytes")!.GetValue(bitmap)!;
+                if (pixels.Length == 0 || Array.TrueForAll(pixels, value => value == 0))
+                    throw new InvalidOperationException("The CZI did not decode its pixel data.");
             }
             else
             {

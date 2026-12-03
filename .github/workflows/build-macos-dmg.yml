@@ -129,9 +129,14 @@ jobs:
             https://huggingface.co/datasets/RendeiroLab/LazySlide-data/resolve/88bda71cc118882546fd0484f6253f4fed1c255c/sample.svs \
             -o "$sample"
           (cd "$RUNNER_TEMP" && printf '%s  sample.svs\n' ed92d5a9f2e86df67640d6f92ce3e231419ce127131697fbbce42ad5e002c8a7 | shasum -a 256 -c)
+          czi="$RUNNER_TEMP/zeiss-stack.czi"
+          curl --fail --location --retry 2 --max-time 35 \
+            https://raw.githubusercontent.com/zeissmicroscopy/ZEN_API_Python_CZI_workshop/cbcd71fc79b659b077a766c73116a3923fc0412f/workshop/notebooks/data/T%3D3_Z%3D5_CH%3D2_X%3D240_Y%3D170.czi \
+            -o "$czi"
+          (cd "$RUNNER_TEMP" && printf '%s  zeiss-stack.czi\n' 293a1e7287f680be29428ca7818a746887cb818a8247aae477f100ba44de4127 | shasum -a 256 -c)
           python3 -m venv "$RUNNER_TEMP/verify-python"
           "$RUNNER_TEMP/verify-python/bin/python" -m pip install numpy tifffile
-          "$RUNNER_TEMP/verify-python/bin/python" "$GITHUB_WORKSPACE/packaging/.github/verification/macos/verify.py" "$dmg" "$BIOGTK_ARCH" "$BIOGTK_VERSION" "$sample"
+          "$RUNNER_TEMP/verify-python/bin/python" "$GITHUB_WORKSPACE/packaging/.github/verification/macos/verify.py" "$dmg" "$BIOGTK_ARCH" "$BIOGTK_VERSION" "$sample" "$czi"
           (cd "$RUNNER_TEMP" && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
 
       - name: Upload DMG
