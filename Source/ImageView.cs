@@ -210,7 +210,7 @@ namespace BioGTK
                     if (pass == 1 && an.Selected)
                         continue;
 
-                    if (Tools.HitTestMask(an, worldPoint))
+                    if (Tools.HitTestMask(an, worldPoint, SelectedImage))
                     {
                         hit = an;
                         break;
@@ -264,6 +264,8 @@ namespace BioGTK
             if (string.IsNullOrWhiteSpace(key))
                 return;
 
+            zarrLabelLoads.Cancel(image);
+            zarrLabelLoadAttempted.Add(key);
             zarrLabelOverlays[key] = overlays ?? new List<ROI>();
             BioLib.Recorder.Record(BioLib.Recorder.GetCurrentMethodInfo(), false, image?.file ?? string.Empty, overlays?.Count ?? 0, keyOverride ?? string.Empty);
         }
@@ -275,84 +277,128 @@ namespace BioGTK
 
         public void RefreshZarrLabelOverlays(BioImage image, string? sourceOverride = null)
         {
-            if (image == null)
+            if (Thread.CurrentThread != _gtkMainThread)
+            {
+                _ = ObserveZarrLabelLoadAsync(TabsView.InvokeOnGtkThreadAsync(() =>
+                {
+                    _ = QueueZarrLabelOverlays(image, sourceOverride, refresh: true);
+                }));
                 return;
+            }
 
-            string source = sourceOverride ?? image.file;
-            if (string.IsNullOrWhiteSpace(source))
-                source = image.Filename;
+            _ = QueueZarrLabelOverlays(image, sourceOverride, refresh: true);
+        }
 
-            if (string.IsNullOrWhiteSpace(source) ||
-                (!source.Contains(".zarr", StringComparison.OrdinalIgnoreCase) && !Directory.Exists(source)))
+        internal Task EnsureZarrLabelOverlaysAsync(BioImage image) => QueueZarrLabelOverlays(image);
+
+        private Task QueueZarrLabelOverlays(BioImage image, string? sourceOverride = null, bool refresh = false)
+        {
+            if (image == null || _destroyRequested || _viewerCleanupDone || !Images.Contains(image))
+                return Task.CompletedTask;
+
+            string key = GetOverlayKey(image);
+            if (string.IsNullOrWhiteSpace(key))
+                return Task.CompletedTask;
+            var pending = zarrLabelLoads.GetPending(image);
+            if (!refresh)
+            {
+                if (pending != null)
+                    return pending;
+                if (zarrLabelLoads.GetFailure(image) is { } failure)
+                    return failure.Completion;
+                if (zarrLabelOverlays.ContainsKey(key) || zarrLabelLoadAttempted.Contains(key))
+                    return Task.CompletedTask;
+            }
+
+            var source = BioLib.Zarr.CaptureLabelOverlaySource(image, sourceOverride);
+            zarrLabelLoadAttempted.Add(key);
+            var pendingLoad = zarrLabelLoads.Start(image, source.Path,
+                token => BioLib.Zarr.LoadLabelOverlaysAsync(source, token),
+                overlays => PublishZarrLabelOverlays(image, key, source.Path, overlays));
+            if (!ReferenceEquals(pending, pendingLoad))
+            {
+                GLib.Timeout.Add(ZarrLabelLoadQueue.StatusDelayMilliseconds, () =>
+                {
+                    if (ReferenceEquals(zarrLabelLoads.GetPending(image), pendingLoad))
+                        UpdateZarrLabelStatus(image);
+                    return false;
+                });
+                _ = ObserveZarrLabelLoadAsync(pendingLoad, image);
+            }
+            return pendingLoad;
+        }
+
+        private bool PublishZarrLabelOverlays(BioImage image, string key, string source, List<ROI> overlays)
+        {
+            if (_destroyRequested || _viewerCleanupDone || !Images.Contains(image) || GetOverlayKey(image) != key)
+                return false;
+
+            if (overlays.Count == 0 && image.Annotations != null)
+                overlays.AddRange(image.Annotations.Where(IsZarrLabelRoi));
+
+            zarrLabelOverlays[key] = overlays;
+            if (!string.IsNullOrEmpty(source))
+                zarrLabelOverlays[source] = overlays;
+            SyncZarrLabelAnnotations(image, overlays);
+            try
+            {
+                if (ReferenceEquals(App.viewer, this))
+                    App.roiManager?.UpdateAnnotationList();
+                RequestDeferredRender();
+                BioLib.Recorder.Record(BioLib.Recorder.GetCurrentMethodInfo(), false, source);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Refresh Zarr label display failed: {ex.Message}");
+            }
+            return true;
+        }
+
+        private async Task ObserveZarrLabelLoadAsync(Task pending, BioImage? image = null)
+        {
+            try
+            {
+                await pending.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Load Zarr labels failed: {ex.Message}");
+            }
+
+            if (image == null)
                 return;
 
             try
             {
-                var overlays = BioLib.Zarr.LoadLabelOverlaysAsync(image, source).GetAwaiter().GetResult();
-                if (overlays == null || overlays.Count == 0)
-                {
-                    // Some saved Zarrs expose the labels on disk but do not
-                    // advertise them through the async label discovery path.
-                    // Fall back to a direct labels-folder scan so the masks
-                    // still render after reopen.
-                    var zarrType = typeof(BioImage).Assembly.GetType("BioLib.Zarr");
-                    var method = zarrType?.GetMethod(
-                        "LoadLabelsAsROIs",
-                        System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
-                    if (method != null)
-                    {
-                        var result = method.Invoke(null, new object[] { image, source }) as List<ROI>;
-                        if (result != null && result.Count > 0)
-                            overlays = result;
-                    }
-                }
-                if ((overlays == null || overlays.Count == 0) && image.Annotations != null)
-                {
-                    var existing = image.Annotations.Where(IsZarrLabelRoi).ToList();
-                    if (existing.Count > 0)
-                        overlays = existing;
-                }
-
-                SetZarrLabelOverlays(image, overlays);
-                SetZarrLabelOverlays(image, overlays, source);
-                SyncZarrLabelAnnotations(image, overlays);
-                BioLib.Recorder.Record(BioLib.Recorder.GetCurrentMethodInfo(), false, source);
+                await TabsView.InvokeOnGtkThreadAsync(() => UpdateZarrLabelStatus(image)).ConfigureAwait(false);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                Console.WriteLine($"Refresh Zarr label status failed: {ex.Message}");
             }
+        }
+
+        private void UpdateZarrLabelStatus(BioImage image)
+        {
+            if (!_destroyRequested && !_viewerCleanupDone && ReferenceEquals(App.viewer, this) &&
+                ReferenceEquals(SelectedImage, image))
+                UpdateStatus();
         }
 
         private List<ROI> GetZarrLabelOverlays(BioImage image)
         {
+            _ = EnsureZarrLabelOverlaysAsync(image);
             string key = GetOverlayKey(image);
-            if (string.IsNullOrWhiteSpace(key))
-                return new List<ROI>();
-
-            if (zarrLabelOverlays.TryGetValue(key, out var overlays) && overlays != null && overlays.Count > 0)
+            if (zarrLabelOverlays.TryGetValue(key, out var overlays))
                 return overlays;
 
-            if (!zarrLabelLoadAttempted.Contains(key))
-            {
-                zarrLabelLoadAttempted.Add(key);
-                RefreshZarrLabelOverlays(image, key);
-                if (zarrLabelOverlays.TryGetValue(key, out overlays) && overlays != null)
-                    return overlays;
-            }
-
-            if (image?.Annotations != null)
-            {
-                var synced = image.Annotations.Where(IsZarrLabelRoi).ToList();
-                if (synced.Count > 0)
-                    return synced;
-            }
-
-            return new List<ROI>();
+            return image?.Annotations?.Where(IsZarrLabelRoi).ToList() ?? new List<ROI>();
         }
 
-        public List<ROI> GetZarrLabelOverlaysForImage(BioImage image)
-            => new List<ROI>(GetZarrLabelOverlays(image));
-
+        public List<ROI> GetZarrLabelOverlaysForImage(BioImage image) => new(GetZarrLabelOverlays(image));
         private static bool IsZarrLabelRoi(ROI roi)
         {
             return roi != null &&
@@ -469,6 +515,7 @@ namespace BioGTK
         public bool ShowOverview { get; set; } = true;
         private readonly Dictionary<string, List<ROI>> zarrLabelOverlays = new Dictionary<string, List<ROI>>();
         private readonly HashSet<string> zarrLabelLoadAttempted = new HashSet<string>();
+        private readonly ZarrLabelLoadQueue zarrLabelLoads = new(TabsView.InvokeOnGtkThreadAsync);
         /* Getting the selected buffer from the selected image. */
         public static AForge.Bitmap SelectedBuffer
         {
@@ -549,6 +596,7 @@ namespace BioGTK
         private Gtk.Scrollbar vScroll;
         [Builder.Object]
         public Menu contextMenu;
+        private MenuItem retryZarrLabels = null!;
         [Builder.Object]
         private MenuItem goToOriginMenu;
         [Builder.Object]
@@ -1015,7 +1063,8 @@ namespace BioGTK
                                     continue;
                                 }
                                 paint.Style = SKPaintStyle.Fill;
-                                RectangleD p = ToScreenRectForImage(im, an.X, an.Y, an.W, an.H);
+                                var maskBounds = ViewerSpatialCalibration.MaskDisplayBounds(im, an);
+                                RectangleD p = ToScreenRectForImage(im, maskBounds.X, maskBounds.Y, maskBounds.W, maskBounds.H);
                                 if (!IsScreenRectVisible(p, width, height))
                                     continue;
                                 const byte maskOverlayAlpha = 96;
@@ -1151,7 +1200,8 @@ namespace BioGTK
                         if (an == null || an.roiMask == null)
                             continue;
                         paint.Style = SKPaintStyle.Fill;
-                        RectangleD p = ToScreenRectForImage(im, an.X, an.Y, an.W, an.H);
+                        var maskBounds = ViewerSpatialCalibration.MaskDisplayBounds(im, an);
+                        RectangleD p = ToScreenRectForImage(im, maskBounds.X, maskBounds.Y, maskBounds.W, maskBounds.H);
                         if (!IsScreenRectVisible(p, width, height))
                             continue;
                         using SKImage sim = MaskToSKImage(an.roiMask, Color.FromArgb(220, 0, 120, 255), 220);
@@ -1293,6 +1343,7 @@ namespace BioGTK
                 return;
 
             _viewerCleanupDone = true;
+            zarrLabelLoads.Close();
             StopTimePlayback();
             cachedTimingImage = null;
             cachedTimingTask = null;
@@ -1616,8 +1667,8 @@ namespace BioGTK
                 ClampPyramidalOrigin(newOriginX, imageMinX, imageMaxX, viewWorldW),
                 ClampPyramidalOrigin(newOriginY, imageMinY, imageMaxY, viewWorldH)
             );
-            // PyramidalOrigin setter fires UpdateView with both the new origin and
-            // new resolution already in place — one render, correct result.
+            // The new origin and resolution are both in place before refreshing the readout.
+            UpdateStatus();
         }
         public void SetTitle(string s)
         {
@@ -2387,6 +2438,12 @@ namespace BioGTK
             tBar.AddEvents((int)EventMask.ScrollMask);
             this.ScrollEvent += ImageView_WindowScrollEvent;
             this.AddEvents((int)EventMask.ScrollMask);
+            View.AddEvents((int)EventMask.LeaveNotifyMask);
+            View.LeaveNotifyEvent += (_, _) =>
+            {
+                cursorScreenPosition = null;
+                UpdateStatus();
+            };
             if (MacOS)
             {
                 View.MotionNotifyEvent += ImageView_MotionNotifyEvent;
@@ -2445,6 +2502,16 @@ namespace BioGTK
             paste.ButtonPressEvent += Paste_ButtonPressEvent;
             draw.ButtonPressEvent += Draw_ButtonPressEvent;
             fill.ButtonPressEvent += Fill_ButtonPressEvent;
+            retryZarrLabels = new MenuItem("Retry Zarr Labels") { NoShowAll = true };
+            retryZarrLabels.Activated += (_, _) =>
+            {
+                if (SelectedImage is { } image && zarrLabelLoads.GetFailure(image) is { } failure)
+                {
+                    _ = QueueZarrLabelOverlays(image, failure.Source, refresh: true);
+                    UpdateZarrLabelStatus(image);
+                }
+            };
+            contextMenu.Append(retryZarrLabels);
 
             play.Activated += Play_Activated;
             stop.Activated += Stop_Activated;
@@ -2535,6 +2602,7 @@ namespace BioGTK
             ShowROIs = true;
             UpdateRoiMenuState();
             UpdateView();
+            UpdateStatus();
         }
 
         private void RoiHide_ButtonPressEvent(object o, ButtonPressEventArgs args)
@@ -2542,6 +2610,7 @@ namespace BioGTK
             ShowROIs = false;
             UpdateRoiMenuState();
             UpdateView();
+            UpdateStatus();
         }
 
         private void HScroll_ValueChanged(object sender, EventArgs e)
@@ -2615,6 +2684,7 @@ namespace BioGTK
         private void ImageView_Destroyed(object o, EventArgs args)
         {
             _destroyRequested = true;
+            zarrLabelLoads.Close();
             StopTimePlayback();
             lock (openViewers)
                 openViewers.Remove(this);
@@ -3251,6 +3321,7 @@ namespace BioGTK
                 if (roi != null)
                     roi.Selected = false;
             }
+            UpdateStatus();
         }
 
         /// When the user clicks the "Go to Origin" button, the viewer's origin is set to the negative
@@ -4306,40 +4377,107 @@ namespace BioGTK
         /// It updates the status of the user.
         public void UpdateStatus()
         {
-            if (_destroyRequested || _viewerCleanupDone || !ReferenceEquals(App.viewer, this))
+            if (_destroyRequested || _viewerCleanupDone || statusLabel == null || !ReferenceEquals(App.viewer, this))
                 return;
 
             var image = SelectedImage;
             if (image == null || image.Resolutions.Count == 0 ||
                 (image.Buffers.Count == 0 && image.Type != BioImage.ImageType.well && !image.IsZarrSource))
             {
+                ClearCursorPixel();
                 statusLabel.Text = string.Empty;
                 statusLabel.TooltipText = null;
                 return;
             }
 
             var timing = GetImageTimingAsync(image);
-            string planeTiming = timing.IsCompletedSuccessfully
-                ? timing.Result?.DescribePlaneTiming(image.Coordinate) ?? string.Empty
-                : string.Empty;
-            statusLabel.TooltipText = planeTiming.Length == 0 ? null : planeTiming;
+            var metadata = timing.IsCompletedSuccessfully ? timing.Result : null;
+            string planeTiming = metadata?.DescribePlaneTiming(image.Coordinate) ?? string.Empty;
+
+            ITileSchema? schema = openSlide
+                ? (_openSlideBase ?? image.OpenSlideBase)?.Schema
+                : (_slideBase ?? image.SlideBase)?.Schema;
+            var grid = ViewerSpatialCalibration.ForDisplay(image, schema, Resolution, metadata);
+            string pixelSize = grid?.DescribePixelSize() ?? string.Empty;
+            string lineLength = ShowROIs ? DescribeSelectedLine(image, schema, grid, metadata) : string.Empty;
+            string labelStatus = zarrLabelLoads.DescribeStatus(image, System.Diagnostics.Stopwatch.GetTimestamp());
+            string retryHint = zarrLabelLoads.GetFailure(image) is null ? string.Empty :
+                "Right-click the image and choose Retry Zarr Labels.";
+            var tooltip = new[] { labelStatus, retryHint, lineLength, planeTiming, pixelSize }.Where(part => part.Length != 0);
+            string tooltipText = string.Join(Environment.NewLine, tooltip);
+            statusLabel.TooltipText = tooltipText.Length == 0 ? null : tooltipText;
+
+            string position = string.Empty;
+            PointD? cursorPixel = null;
+            if (cursorScreenPosition is { } screen)
+            {
+                var world = ImageToViewSpace(screen.X, screen.Y);
+                if (grid is { } display)
+                {
+                    if (display.CursorPixel(world) is { } pixel)
+                    {
+                        cursorPixel = pixel;
+                        position = display.DescribePosition(pixel);
+                    }
+                }
+                else
+                {
+                    cursorPixel = image.ToImageSpace(world);
+                    position = $"({world.X:F}, {world.Y:F})";
+                }
+            }
+
+            int displayLevel = grid?.Level ?? Level;
+            UpdateCursorPixelSample(image, cursorPixel, grid?.Level ?? 0, grid.HasValue && image.isPyramidal);
 
             string coordinates = $"{zBar.Value + 1}/{zBar.Adjustment.Upper + 1}, " +
                 $"{cBar.Value + 1}/{cBar.Adjustment.Upper + 1}, {tBar.Value + 1}/{tBar.Adjustment.Upper + 1}, ";
+            if (lineLength.Length != 0)
+                coordinates += lineLength + ", ";
             if (planeTiming.Length != 0)
                 coordinates += planeTiming + ", ";
 
             string formattedResolution = FormatResolution(Resolution);
-            string imageStatus = coordinates + mousePoint + mouseColor + ", " + image.Resolutions[0].PixelFormat +
+            if (pixelSize.Length != 0)
+                coordinates += pixelSize + ", ";
+            string cursorStatus = position.Length == 0 ? string.Empty : position + mouseColor + ", ";
+            string labelPrefix = labelStatus.Length == 0 ? string.Empty : labelStatus + " · ";
+            string imageStatus = labelPrefix + coordinates + cursorStatus + image.Resolutions[0].PixelFormat +
                 $", ({image.Volume.Location.X:N2}, {image.Volume.Location.Y:N2}) ";
             if (image.Type == BioImage.ImageType.stack)
-                statusLabel.Text = imageStatus + $"{Origin.X:N2},{Origin.Y:N2}, Res:{formattedResolution} Level:{Level}";
+                statusLabel.Text = imageStatus + $"{Origin.X:N2},{Origin.Y:N2}, Res:{formattedResolution} Level:{displayLevel}";
             else if (image.Type == BioImage.ImageType.pyramidal || image.Type == BioImage.ImageType.well)
             {
                 string wellStatus = image.Type == BioImage.ImageType.well ? $", WellIndex:{image.WellIndex}" : string.Empty;
-                statusLabel.Text = imageStatus + $"{PyramidalOrigin.X:N2},{PyramidalOrigin.Y:N2} , Level:{Level} Res:{formattedResolution}" +
+                statusLabel.Text = imageStatus + $"{PyramidalOrigin.X:N2},{PyramidalOrigin.Y:N2} , Level:{displayLevel} Res:{formattedResolution}" +
                     wellStatus;
             }
+        }
+
+        internal static string DescribeSelectedLine(BioImage image, ITileSchema? schema, ViewerSpatialCalibration? grid,
+            ImagePlaybackTiming? metadata)
+        {
+            if (GetSelectedLine(image) is not { } line)
+                return string.Empty;
+
+            // Annotations stay in the base image coordinate system while the viewport zooms.
+            var baseGrid = grid?.Level == 0 ? grid : ViewerSpatialCalibration.ForLevel(image, schema, 0, metadata);
+            return baseGrid?.DescribeLineLength(line.GetPoint(0), line.GetPoint(1)) ?? string.Empty;
+        }
+
+        private static ROI? GetSelectedLine(BioImage image)
+        {
+            ROI? selected = null;
+            foreach (var roi in image.Annotations)
+            {
+                if (roi == null || !roi.Selected || roi.type != ROI.Type.Line ||
+                    roi.coord != image.Coordinate || roi.GetPointCount() != 2)
+                    continue;
+                if (selected != null)
+                    return null;
+                selected = roi;
+            }
+            return selected;
         }
 
         private static string FormatResolution(double resolution)
@@ -4367,30 +4505,37 @@ namespace BioGTK
                 RequestViewportRefresh();
             }
         }
-        private string mousePoint = "";
+        private PointD? cursorScreenPosition;
         private string mouseColor = "";
         private int _cursorPixelSampleRequestId;
+        private (BioImage Image, ZCT Coordinate, int Well, int Level, int X, int Y)? pendingCursorPixel;
 
-        private void UpdateCursorPixelSample(PointD imagePoint)
+        private void UpdateCursorPixelSample(BioImage image, PointD? imagePoint, int level, bool useTiles)
         {
-            var image = SelectedImage;
-            if (image == null)
-                return;
-
-            int pixelX = (int)Math.Floor(imagePoint.X);
-            int pixelY = (int)Math.Floor(imagePoint.Y);
-            if (pixelX < 0 || pixelY < 0 || pixelX >= image.SizeX || pixelY >= image.SizeY)
+            var raster = image.Resolutions[level];
+            if (imagePoint is not { } point || !(point.X >= 0 && point.Y >= 0 &&
+                point.X < (useTiles ? raster.SizeX : image.SizeX) && point.Y < (useTiles ? raster.SizeY : image.SizeY)))
             {
-                Interlocked.Increment(ref _cursorPixelSampleRequestId);
+                ClearCursorPixel();
+                return;
+            }
+
+            int pixelX = (int)Math.Floor(point.X);
+            int pixelY = (int)Math.Floor(point.Y);
+            if (image.IsZarrSource || useTiles)
+            {
+                var request = (image, image.Coordinate, image.WellIndex, level, pixelX, pixelY);
+                if (pendingCursorPixel is { } pending && pending.Equals(request))
+                    return;
+
+                pendingCursorPixel = request;
                 mouseColor = string.Empty;
+                int id = Interlocked.Increment(ref _cursorPixelSampleRequestId);
+                _ = UpdateCursorPixelValueAsync(image, image.Coordinate, level, pixelX, pixelY, id);
                 return;
             }
 
-            if (image.IsZarrSource)
-            {
-                QueueCursorPixelSample(imagePoint);
-                return;
-            }
+            ClearCursorPixel();
 
             try
             {
@@ -4425,28 +4570,20 @@ namespace BioGTK
                 : value.ToString("G6");
         }
 
-        private void QueueCursorPixelSample(PointD imagePoint)
+        private void ClearCursorPixel()
         {
-            var image = SelectedImage;
-            if (image?.IsZarrSource != true || slideRenderer == null)
-                return;
-
-            int pixelX = (int)Math.Floor(imagePoint.X);
-            int pixelY = (int)Math.Floor(imagePoint.Y);
-            int requestId = Interlocked.Increment(ref _cursorPixelSampleRequestId);
-            if (pixelX < 0 || pixelY < 0 || pixelX >= image.SizeX || pixelY >= image.SizeY)
+            if (pendingCursorPixel.HasValue)
             {
-                mouseColor = string.Empty;
-                return;
+                pendingCursorPixel = null;
+                Interlocked.Increment(ref _cursorPixelSampleRequestId);
             }
-
-            ZCT coordinate = image.Coordinate;
-            _ = UpdateCursorPixelValueAsync(image, coordinate, pixelX, pixelY, requestId);
+            mouseColor = string.Empty;
         }
 
         private async Task UpdateCursorPixelValueAsync(
             BioImage image,
             ZCT coordinate,
+            int level,
             int pixelX,
             int pixelY,
             int requestId)
@@ -4459,24 +4596,58 @@ namespace BioGTK
                 if (requestId != _cursorPixelSampleRequestId || !ReferenceEquals(image, SelectedImage))
                     return;
 
-                double? value = await slideRenderer.SampleZarrPixelAsync(
-                    image, coordinate, pixelX, pixelY).ConfigureAwait(false);
-                if (!value.HasValue || requestId != _cursorPixelSampleRequestId ||
-                    !ReferenceEquals(image, SelectedImage))
+                string? value = null;
+                if (image.IsZarrSource && image.Type != BioImage.ImageType.well && image.levels?.Count > level)
+                {
+                    double? measured = await SlideRenderer.SampleZarrLevelAsync(image, image.levels[level],
+                        coordinate, level, pixelX, pixelY).ConfigureAwait(false);
+                    if (measured.HasValue)
+                        value = FormatPixelValue(measured.Value);
+                }
+                else if (image.IsZarrSource && image.Type == BioImage.ImageType.well && slideRenderer != null)
+                {
+                    double? measured = await slideRenderer.SampleZarrPixelAsync(image, coordinate, level, pixelX, pixelY)
+                        .ConfigureAwait(false);
+                    if (measured.HasValue)
+                        value = FormatPixelValue(measured.Value);
+                }
+                else if (image.Type != BioImage.ImageType.well || !image.IsZarrSource)
+                {
+                    int frame = image.GetFrameIndex(coordinate.Z, coordinate.C, coordinate.T);
+                    using var tile = await image.GetTile(frame, level, pixelX, pixelY, 1, 1, coordinate, returnRaw: true)
+                        .ConfigureAwait(false);
+                    value = FormatTileSample(tile);
+                }
+
+                if (value == null || requestId != _cursorPixelSampleRequestId || !ReferenceEquals(image, SelectedImage))
                     return;
 
                 Gtk.Application.Invoke((s, e) =>
                 {
-                    if (requestId != _cursorPixelSampleRequestId || !ReferenceEquals(image, SelectedImage))
+                    if (_destroyRequested || _viewerCleanupDone || requestId != _cursorPixelSampleRequestId ||
+                        !ReferenceEquals(image, SelectedImage))
                         return;
-                    mouseColor = $", Val: {FormatPixelValue(value.Value)}";
+                    mouseColor = $", Val: {value}";
                     UpdateStatus();
                 });
             }
             catch (Exception ex)
             {
-                AppLog.Append($"Cursor Zarr sample failed: {ex.Message}");
+                AppLog.Append($"Viewer pixel sample failed: {ex.Message}");
             }
+        }
+
+        private static string? FormatTileSample(Bitmap? tile)
+        {
+            if (tile?.Bytes is not { Length: > 0 } bytes)
+                return null;
+            return tile.PixelFormat switch
+            {
+                AForge.PixelFormat.Format24bppRgb when bytes.Length >= 3 => $"({bytes[0]}, {bytes[1]}, {bytes[2]})",
+                AForge.PixelFormat.Format48bppRgb when bytes.Length >= 6 =>
+                    $"({BitConverter.ToUInt16(bytes, 0)}, {BitConverter.ToUInt16(bytes, 2)}, {BitConverter.ToUInt16(bytes, 4)})",
+                _ => SlideRenderer.DecodePixelSample(bytes, tile.PixelFormat) is double value ? FormatPixelValue(value) : null
+            };
         }
 
         public bool showRROIs = true;
@@ -4500,7 +4671,6 @@ namespace BioGTK
         public static bool x2State;
         public static bool mouseLeftState;
         public static ModifierType Modifiers;
-        PointD mouseD = new PointD(0, 0);
         PointD pd;
         PointD mouseDownInt = new PointD(0, 0);
         PointD mouseMoveInt = new PointD(0, 0);
@@ -4626,6 +4796,7 @@ namespace BioGTK
 
             Origin = new PointD(newOriginX, newOriginY);
             UpdateView(true);
+            UpdateStatus();
             BioLib.Recorder.Record(BioLib.Recorder.GetCurrentMethodInfo(), false, mouseScreenPos.X, mouseScreenPos.Y, factor);
         }
 
@@ -4645,11 +4816,9 @@ namespace BioGTK
 
             // Convert to view space (world coordinates)
             PointD p = ImageToViewSpace(e.Event.X, e.Event.Y);
-            mousePoint = "(" + (p.X.ToString("F")) + ", " + (p.Y.ToString("F")) + ")";
+            cursorScreenPosition = MouseMove;
             if (SelectedImage == null)
                 return;
-            mouseD = SelectedImage.ToImageSpace(p);
-            UpdateCursorPixelSample(mouseD);
             if (e.Event.State.HasFlag(ModifierType.Button2Mask) &&
                 Tools.currentTool.type != Tools.Tool.Type.pan)
             {
@@ -4720,6 +4889,7 @@ namespace BioGTK
                 return;
             // Delegate all tool logic to Tools.cs
             App.tools.ToolUp(pointer, e);
+            UpdateStatus();
         }
 
         /// <summary>
@@ -4746,8 +4916,6 @@ namespace BioGTK
             if (SelectedImage == null)
                 return;
 
-            mouseD = SelectedImage.ToImageSpace(pd);
-
             if (e.Event.Button == 1 && TryNavigateFromOverview(e.Event.X, e.Event.Y))
                 return;
 
@@ -4770,6 +4938,7 @@ namespace BioGTK
             // Context menu
             if (e.Event.Button == 3)
             {
+                retryZarrLabels.Visible = zarrLabelLoads.GetFailure(SelectedImage) is not null;
                 contextMenu.Popup();
                 return; // Don't process tool events for right-click
             }
@@ -4822,12 +4991,9 @@ namespace BioGTK
                 ind++;
             }
 
-            // Refresh the status value immediately on a click as well as on hover.
-            if (e.Event.Button == 1)
-                UpdateCursorPixelSample(mouseD);
-            UpdateStatus();
-
+            cursorScreenPosition = new PointD(e.Event.X, e.Event.Y);
             App.tools.ToolDown(pointer, e);
+            UpdateStatus();
             // On macOS pyramidal, a click alone doesn't change origin/resolution so there
             // is nothing to re-render. Avoid launching a spurious async pipeline invocation.
             if (!(MacOS && SelectedImage?.isPyramidal == true))

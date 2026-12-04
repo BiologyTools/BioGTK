@@ -48,7 +48,7 @@ namespace BioGTKApp
 
 ## Automation.NET package
 
-The repository's `NuGet.Config` restores Automation.NET from `Source/nuget`. The package includes its .NET 10 assembly and corresponding source. A project outside this repository that references BioGTK needs the same local package source in its NuGet configuration while Automation.NET is distributed through this checkout.
+The repository's `NuGet.Config` restores Automation.NET from `Source/nuget`. The package includes its .NET 10 assembly and corresponding source. Consumers of the BioGTK NuGet package need this feed in their NuGet configuration while Automation.NET is distributed through this checkout.
 
 ## Setting up segmentation models
 

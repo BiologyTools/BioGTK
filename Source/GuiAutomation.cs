@@ -25,8 +25,8 @@ namespace BioGTK
 
         public Task<GuiRecording> RecordAsync() => desktop.RecordAsync();
 
-        internal Task<GuiRecording> RecordAsync(CancellationToken stopToken, Func<StopPress?> getStopPress,
-            bool promptUserIfDisabled, TaskCompletionSource inputReady) =>
+        internal Task<GuiRecording> RecordAsync(CancellationToken stopToken, Func<StopPress?>? getStopPress,
+            bool promptUserIfDisabled, TaskCompletionSource? inputReady) =>
             desktop.RecordAsync(stopToken, getStopPress, inputReady, promptUserIfDisabled);
 
         public Task ReplayAsync(GuiRecording recording, TimeSpan preparationTime = default) =>

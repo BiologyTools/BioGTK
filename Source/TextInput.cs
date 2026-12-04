@@ -1,4 +1,5 @@
 using Gtk;
+using BioLib;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -30,6 +31,7 @@ namespace BioGTK
 
         #region Constructors / Destructors
         private bool ROItype = true;
+        private ROI? editTarget;
        /// It creates a new TextInput object, which is a Gtk.Window, and returns it
        /// 
        /// @return A new instance of the TextInput class.
@@ -40,6 +42,13 @@ namespace BioGTK
             var ti = new TextInput(builder, builder.GetObject("textInput").Handle);
             ti.ROItype = ROItype;
             return ti;
+        }
+
+        internal static TextInput CreateForLabel(ROI label)
+        {
+            var dialog = Create();
+            dialog.editTarget = label;
+            return dialog;
         }
 
         /* The constructor for the TextInput class. */
@@ -90,15 +99,7 @@ namespace BioGTK
         {
             try
             {
-                ROI ro = null;
-                foreach (var r in ImageView.SelectedImage.Annotations)
-                {
-                    if (r.Selected)
-                    {
-                        ro = r;
-                        break;
-                    }
-                }
+                var ro = editTarget ?? ImageView.SelectedImage?.Annotations.FirstOrDefault(roi => roi?.Selected == true);
                 if (ro == null)
                     return;
                 ro.Text = textinputBox.Text;

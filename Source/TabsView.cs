@@ -430,7 +430,7 @@ namespace BioGTK
             return true;
         }
 
-        private static Task InvokeOnGtkThreadAsync(System.Action action)
+        internal static Task InvokeOnGtkThreadAsync(System.Action action)
         {
             var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             Gtk.Application.Invoke((_, _) =>
@@ -846,36 +846,38 @@ namespace BioGTK
             await PresentCommandResultAsync(sourceImage, bm);
         }
 
-        internal Task PresentCommandResultAsync(BioImage sourceImage, BioImage resultImage)
+        internal async Task PresentCommandResultAsync(BioImage sourceImage, BioImage resultImage)
         {
             if (resultImage == null)
                 throw new InvalidOperationException("ImageJ completed without producing an image result.");
 
-            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            Gtk.Application.Invoke(delegate
+            ImageView? viewer = null;
+            Task labels = Task.CompletedTask;
+            await InvokeOnGtkThreadAsync(() =>
             {
-                try
-                {
-                    PreserveSourceAnnotations(sourceImage, resultImage);
-                    AddTab(resultImage);
-                    Present();
-                    completion.TrySetResult(true);
-                }
-                catch (Exception ex)
-                {
-                    completion.TrySetException(ex);
-                }
-            });
-            return completion.Task;
+                viewer = viewers.FirstOrDefault(candidate => candidate.Images.Contains(sourceImage)) ?? App.viewer;
+                labels = viewer?.EnsureZarrLabelOverlaysAsync(sourceImage) ?? Task.CompletedTask;
+            }).ConfigureAwait(false);
+            await labels.ConfigureAwait(false);
+            await InvokeOnGtkThreadAsync(() =>
+            {
+                PreserveSourceAnnotations(sourceImage, resultImage,
+                    labelOverlays: viewer?.GetZarrLabelOverlaysForImage(sourceImage));
+                AddTab(resultImage);
+                Present();
+            }).ConfigureAwait(false);
         }
-
-        private static void PreserveSourceAnnotations(BioImage source, BioImage target)
+        private static void PreserveSourceAnnotations(BioImage source, BioImage target, bool preserveAnnotationPixels = false,
+            IEnumerable<ROI>? labelOverlays = null)
         {
-            if (source == null || target == null)
+            if (source == null || target == null || ReferenceEquals(source, target))
                 return;
 
             if (target.Annotations == null)
                 target.Annotations = new List<ROI>();
+
+            var inputGrid = preserveAnnotationPixels ? ViewerSpatialCalibration.ForAnnotationBase(source) : null;
+            var outputGrid = preserveAnnotationPixels ? ViewerSpatialCalibration.ForAnnotationBase(target) : null;
 
             foreach (ROI roi in source.Annotations ?? Enumerable.Empty<ROI>())
             {
@@ -883,20 +885,39 @@ namespace BioGTK
                     continue;
 
                 ROI copy = roi.Copy();
-                ScaleAnnotationToTargetVolume(copy, source, target);
+                bool supportsPixelMapping = roi.type switch
+                {
+                    ROI.Type.Point or ROI.Type.Label => roi.GetPointCount() == 1,
+                    ROI.Type.Line => roi.GetPointCount() == 2,
+                    ROI.Type.Polygon or ROI.Type.Polyline or ROI.Type.Freeform => roi.GetPointCount() > 0,
+                    ROI.Type.Rectangle or ROI.Type.Ellipse => true,
+                    _ => false
+                };
+                if (supportsPixelMapping && inputGrid is { } input && outputGrid is { } output &&
+                    input.Width == output.Width && input.Height == output.Height)
+                {
+                    if (roi.type is ROI.Type.Rectangle or ROI.Type.Ellipse)
+                    {
+                        copy.BoundingBox = output.ToWorld(input.ToPixel(roi.BoundingBox));
+                        copy.Validate();
+                    }
+                    else
+                    {
+                        copy.Points = roi.Points.Select(point => output.ToWorld(input.ToPixel(point))).ToList();
+                    }
+                }
+                else
+                    ScaleAnnotationToTargetVolume(copy, source, target);
                 target.Annotations.Add(copy);
             }
 
-            if (App.viewer == null)
-                return;
-
-            foreach (ROI roi in App.viewer.GetZarrLabelOverlaysForImage(source))
+            foreach (ROI roi in labelOverlays ?? Enumerable.Empty<ROI>())
             {
                 if (roi == null)
                     continue;
 
                 if (!string.IsNullOrWhiteSpace(roi.roiID) &&
-                    target.Annotations.Any(a => a != null && a.roiID == roi.roiID))
+                    ContainsLabelOverlay(target, roi))
                     continue;
 
                 ROI copy = roi.Copy();
@@ -1277,6 +1298,7 @@ namespace BioGTK
         }
         private async void SaveZarr_ButtonPressEvent(object o, ButtonPressEventArgs args)
         {
+            ImageView? viewer = App.viewer;
             BioImage image = ImageView.SelectedImage;
             if (image == null)
                 return;
@@ -1304,7 +1326,7 @@ namespace BioGTK
             var cancellationLock = new object();
             bool saving = true;
             Exception? failure = null;
-            StartProgress("Saving Zarr", $"Saving {image.ID} as Zarr.", () =>
+            int run = StartProgress("Saving Zarr", $"Saving {image.ID} as Zarr.", () =>
             {
                 lock (cancellationLock)
                 {
@@ -1316,7 +1338,18 @@ namespace BioGTK
             });
             try
             {
-                MergeZarrLabelOverlaysIntoAnnotations(image);
+                if (viewer != null)
+                    await viewer.EnsureZarrLabelOverlaysAsync(image).WaitAsync(cancellation.Token).ConfigureAwait(false);
+
+                ROI[] annotations = Array.Empty<ROI>();
+                await InvokeOnGtkThreadAsync(() =>
+                {
+                    cancellation.Token.ThrowIfCancellationRequested();
+                    if (viewer != null && !viewer.Images.Contains(image))
+                        throw new OperationCanceledException();
+                    MergeZarrLabelOverlaysIntoAnnotations(image, viewer);
+                    annotations = image.Annotations.ToArray();
+                }).ConfigureAwait(false);
                 await Task.Run(() => Zarr.SaveZarr(image, outputPath, includeV2, percent =>
                 {
                     if (cancellation.IsCancellationRequested)
@@ -1326,11 +1359,11 @@ namespace BioGTK
                 }, staging =>
                 {
                     BioImage.Status = "Saving Zarr annotations";
-                    Zarr.WriteROIs(image, staging, cancellation.Token);
-                    Zarr.SaveLabelOverlaysAsync(image, image.Annotations, staging, cancellation.Token).GetAwaiter().GetResult();
-                }, cancellation.Token));
+                    Zarr.WriteRoiSnapshot(image, annotations, staging, cancellation.Token);
+                    Zarr.SaveLabelOverlaysAsync(image, annotations, staging, cancellation.Token).GetAwaiter().GetResult();
+                }, cancellation.Token)).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            catch (OperationCanceledException)
             {
             }
             catch (Exception ex)
@@ -1341,17 +1374,11 @@ namespace BioGTK
             {
                 lock (cancellationLock)
                     saving = false;
-                StopProgress();
+                StopProgress(run);
             }
 
             if (failure != null)
-            {
-                using var dialog = new MessageDialog(this, DialogFlags.Modal,
-                    MessageType.Error, ButtonsType.Ok, "{0}", failure.Message);
-                dialog.Title = "Zarr Export Failed";
-                dialog.Run();
-                dialog.Destroy();
-            }
+                await InvokeOnGtkThreadAsync(() => ShowImageExportFailure("Zarr Export Failed", failure)).ConfigureAwait(false);
         }
 
         private async void ExportAcquisitionMetadata_Activated(object? sender, EventArgs args)
@@ -2187,7 +2214,7 @@ namespace BioGTK
                 if (!Directory.Exists(zarrDir) && !zarrDir.EndsWith(".zarr", StringComparison.OrdinalIgnoreCase))
                     return;
 
-                var rois = BioLib.Zarr.LoadROIs(zarrDir);
+                var rois = Zarr.LoadROIs(zarrDir, image);
                 if (rois.Count > 0)
                 {
                     image.Annotations.AddRange(rois.Where(r =>
@@ -2224,12 +2251,12 @@ namespace BioGTK
             }
         }
 
-        private static void MergeZarrLabelOverlaysIntoAnnotations(BioImage image)
+        private static void MergeZarrLabelOverlaysIntoAnnotations(BioImage image, ImageView? viewer)
         {
-            if (image == null || App.viewer == null)
+            if (image == null || viewer == null)
                 return;
 
-            var overlays = App.viewer.GetZarrLabelOverlaysForImage(image);
+            var overlays = viewer.GetZarrLabelOverlaysForImage(image);
             if (overlays == null || overlays.Count == 0)
                 return;
 
@@ -2242,7 +2269,7 @@ namespace BioGTK
                     !overlay.roiID.StartsWith("zarr-label:", StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                bool exists = image.Annotations.Any(a => a != null && a.roiID == overlay.roiID);
+                bool exists = ContainsLabelOverlay(image, overlay);
                 if (exists)
                     continue;
 
@@ -2250,6 +2277,9 @@ namespace BioGTK
             }
         }
 
+        private static bool ContainsLabelOverlay(BioImage image, ROI overlay) =>
+            image.Annotations.Any(existing => existing != null && existing.roiID == overlay.roiID &&
+                existing.coord == overlay.coord && existing.shapeIndex == overlay.shapeIndex);
         private static void TrySaveZarrLabelOverlays(BioImage image, string? overrideDir = null)
         {
             try
@@ -2495,7 +2525,8 @@ namespace BioGTK
         {
             // These statuses accompany counted work, so the ETA can use
             // the current phase's rate once it has enough observations.
-            if (status is "Reading image planes." or "Reading tiles." or "Saving OME Image Metadata." or "Writing Zarr tiles" or "Writing Zarr v2 tiles")
+            if (status is "Reading image planes." or "Reading tiles." or "Saving OME Image Metadata." or
+                "Writing OME-TIFF pixels" or "Writing Zarr tiles" or "Writing Zarr v2 tiles")
                 return status;
 
             if (status.StartsWith("Extracting ", StringComparison.Ordinal))
@@ -2599,20 +2630,41 @@ namespace BioGTK
                    source.StartsWith("s3://", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static async Task<(BioImage Image, bool IsTemporary)> GetOmeExportImageAsync(BioImage image)
+        // Older BioLib packages can still prepare exports with OpenZarrAsync.
+        private static readonly Func<string, string?, CancellationToken, Task<BioImage>>? StreamZarrForOmeTiff =
+            typeof(ZarrConversion).GetMethod("OpenForOmeTiffAsync", [typeof(string), typeof(string), typeof(CancellationToken)])
+                ?.CreateDelegate<Func<string, string?, CancellationToken, Task<BioImage>>>();
+
+        private static readonly Action<BioImage[], string, bool, CancellationToken>? WriteCancelableOmeSeries =
+            typeof(BioImage).GetMethod(nameof(BioImage.SaveOMESeries),
+                [typeof(BioImage[]), typeof(string), typeof(bool), typeof(CancellationToken)])
+                ?.CreateDelegate<Action<BioImage[], string, bool, CancellationToken>>();
+
+        private static async Task<(BioImage Image, bool IsTemporary)> GetOmeExportImageAsync(BioImage image, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (image == null)
                 return (null, false);
 
-            if (!IsZarrSource(image))
+            if (!image.IsZarrSource)
                 return (image, false);
 
-            string source = image.file;
-            if (string.IsNullOrWhiteSpace(source))
-                source = image.Filename;
-
-            BioImage exportImage = await BioImage.OpenZarrAsync(source, 0, 0, image.ID).ConfigureAwait(false);
+            string source = image.SourceFile;
+            var preparation = StreamZarrForOmeTiff?.Invoke(source, image.ID, cancellationToken)
+                ?? BioImage.OpenZarrAsync(source, 0, 0, image.ID, cancellationToken);
+            BioImage exportImage = await preparation.ConfigureAwait(false);
             return (exportImage, true);
+        }
+
+        private static void WriteOmeExport(BioImage[] images, string destination, bool savePlanes, CancellationToken cancellationToken)
+        {
+            if (WriteCancelableOmeSeries is { } write)
+                write(images, destination, savePlanes, cancellationToken);
+            else
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                BioImage.SaveOMESeries(images, destination, savePlanes);
+            }
         }
 
         private static void ReleaseTemporaryExportImage(BioImage image)
@@ -2649,61 +2701,110 @@ namespace BioGTK
         /// @return The response type of the filechooser dialog.
         protected async void saveSelectedOMEClick(object sender, EventArgs a)
         {
-            filechooser = new FileChooserDialog("Save Selected OME Image to File", this, FileChooserAction.Save, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
-            if (filechooser.Run() != (int)ResponseType.Accept)
+            using var chooser = new FileChooserDialog("Save Selected OME Image to File", this,
+                FileChooserAction.Save, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
+            if (chooser.Run() != (int)ResponseType.Accept)
                 return;
-            filechooser.Hide();
-            StartProgress("Save Selected OME", "Saving");
-            var (exportImage, isTemporary) = await GetOmeExportImageAsync(ImageView.SelectedImage);
-            try
-            {
-                PreserveSourceAnnotations(ImageView.SelectedImage, exportImage);
-                NormalizeMasksForOmeExport(exportImage);
-                await Task.Run(() => BioImage.SaveOMESeries(new[] { exportImage }, filechooser.Filename, BioImage.Planes));
-            }
-            finally
-            {
-                if (isTemporary)
-                    ReleaseTemporaryExportImage(exportImage);
-            }
-            StopProgress();
+
+            chooser.Hide();
+            var viewer = App.viewer;
+            var image = ImageView.SelectedImage;
+            if (image != null)
+                await SaveOmeImagesAsync(viewer, [image], chooser.Filename, BioImage.Planes);
         }
-        /// This function saves the current series of images to an OME-TIFF file
-        /// 
-        /// @param sender The object that triggered the event.
-        /// @param EventArgs The event arguments.
-        /// 
-        /// @return The response from the filechooser dialog.
+
         protected async void saveTabOMEClick(object sender, EventArgs a)
         {
-            filechooser = new FileChooserDialog("Save Tab as an OME image.", this, FileChooserAction.Save, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
-            if (filechooser.Run() != (int)ResponseType.Accept)
+            using var chooser = new FileChooserDialog("Save Tab as an OME image.", this,
+                FileChooserAction.Save, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
+            if (chooser.Run() != (int)ResponseType.Accept)
                 return;
-            filechooser.Hide();
-            StartProgress("Save Selected OME", "Saving");
-            BioImage[] exportImages = new BioImage[App.viewer.Images.Count];
-            List<BioImage> temporaryImages = new List<BioImage>();
+
+            chooser.Hide();
+            var viewer = App.viewer;
+            if (viewer != null)
+                await SaveOmeImagesAsync(viewer, viewer.Images.ToArray(), chooser.Filename, true);
+        }
+
+        private async Task SaveOmeImagesAsync(ImageView? viewer, BioImage[] sources, string destination, bool savePlanes)
+        {
+            if (sources.Length == 0)
+                return;
+
+            using var cancellation = new CancellationTokenSource();
+            var token = cancellation.Token;
+            var cancellationLock = new object();
+            bool saving = true;
+            int run = StartProgress("Save OME-TIFF", "Preparing OME-TIFF",
+                requestCancel: WriteCancelableOmeSeries != null ? RequestCancel : null);
+            var exportImages = new BioImage[sources.Length];
+            var temporaryImages = new List<BioImage>();
             try
             {
-                for (int i = 0; i < App.viewer.Images.Count; i++)
+                if (viewer != null)
+                    await Task.WhenAll(sources.Select(viewer.EnsureZarrLabelOverlaysAsync)).WaitAsync(token).ConfigureAwait(false);
+
+                for (int i = 0; i < sources.Length; i++)
                 {
-                    BioImage sourceImage = App.viewer.Images[i];
-                    var (exportImage, isTemporary) = await GetOmeExportImageAsync(sourceImage);
-                    PreserveSourceAnnotations(sourceImage, exportImage);
-                    NormalizeMasksForOmeExport(exportImage);
-                    exportImages[i] = exportImage;
+                    var source = sources[i];
+                    var (exportImage, isTemporary) = await GetOmeExportImageAsync(source, token).ConfigureAwait(false);
                     if (isTemporary)
                         temporaryImages.Add(exportImage);
+
+                    await InvokeOnGtkThreadAsync(() =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (viewer != null && !viewer.Images.Contains(source))
+                            throw new OperationCanceledException();
+                        PreserveSourceAnnotations(source, exportImage, preserveAnnotationPixels: true,
+                            labelOverlays: isTemporary ? viewer?.GetZarrLabelOverlaysForImage(source) : null);
+                        NormalizeMasksForOmeExport(exportImage);
+                    }).ConfigureAwait(false);
+                    exportImages[i] = exportImage;
                 }
 
-                await Task.Run(() => BioImage.SaveOMESeries(exportImages, filechooser.Filename, true));
+                await Task.Run(() => WriteOmeExport(exportImages, destination, savePlanes, token), token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                await InvokeOnGtkThreadAsync(() => ShowImageExportFailure("OME-TIFF Export Failed", ex)).ConfigureAwait(false);
             }
             finally
             {
-                foreach (BioImage temp in temporaryImages)
-                    ReleaseTemporaryExportImage(temp);
+                lock (cancellationLock)
+                    saving = false;
+                StopProgress(run);
+                if (temporaryImages.Count > 0)
+                {
+                    await InvokeOnGtkThreadAsync(() =>
+                    {
+                        foreach (var image in temporaryImages)
+                            ReleaseTemporaryExportImage(image);
+                    }).ConfigureAwait(false);
+                }
             }
-            StopProgress();
+
+            void RequestCancel()
+            {
+                lock (cancellationLock)
+                {
+                    if (!saving)
+                        return;
+                    BioImage.Status = "Canceling OME-TIFF export…";
+                    cancellation.Cancel();
+                }
+            }
+        }
+
+        private void ShowImageExportFailure(string title, Exception failure)
+        {
+            using var dialog = new MessageDialog(this, DialogFlags.Modal, MessageType.Error, ButtonsType.Ok, "{0}", failure.Message);
+            dialog.Title = title;
+            dialog.Run();
+            dialog.Destroy();
         }
         /// It saves the current tab as a tiff file
         /// 

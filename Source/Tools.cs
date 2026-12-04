@@ -107,24 +107,20 @@ namespace BioGTK
                 rois.AddRange(value);
             }
         }
-        public static bool HitTestMask(ROI ann, PointD worldPoint)
+        public static bool HitTestMask(ROI ann, PointD worldPoint) => HitTestMask(ann, worldPoint, null);
+
+        internal static bool HitTestMask(ROI ann, PointD worldPoint, BioImage? image)
         {
             if (ann == null || ann.type != ROI.Type.Mask || ann.roiMask == null)
                 return false;
 
-            double x = ann.X;
-            double y = ann.Y;
-            double w = ann.W;
-            double h = ann.H;
-            if (worldPoint.X < x || worldPoint.Y < y ||
-                worldPoint.X > x + w || worldPoint.Y > y + h)
+            var bounds = ViewerSpatialCalibration.MaskDisplayBounds(image, ann);
+            if (bounds.W <= 0 || bounds.H <= 0 || worldPoint.X < bounds.X || worldPoint.Y < bounds.Y ||
+                worldPoint.X >= bounds.X + bounds.W || worldPoint.Y >= bounds.Y + bounds.H)
                 return false;
 
-            if (ann.roiMask.PhysicalSizeX == 0 || ann.roiMask.PhysicalSizeY == 0)
-                return false;
-
-            int mx = (int)Math.Floor((worldPoint.X - x) / ann.roiMask.PhysicalSizeX);
-            int my = (int)Math.Floor((worldPoint.Y - y) / ann.roiMask.PhysicalSizeY);
+            int mx = (int)Math.Floor((worldPoint.X - bounds.X) / (bounds.W / ann.roiMask.Width));
+            int my = (int)Math.Floor((worldPoint.Y - bounds.Y) / (bounds.H / ann.roiMask.Height));
             if (mx < 0 || my < 0 || mx >= ann.roiMask.Width || my >= ann.roiMask.Height)
                 return false;
 
@@ -500,7 +496,9 @@ namespace BioGTK
 
             App.viewer.MouseDown = e;
             bool ctrl = buts.Event.State.HasFlag(ModifierType.ControlMask);
-            var selectableRois = GetSelectableRois(ImageView.SelectedImage).ToList();
+            var image = ImageView.SelectedImage;
+            var selectableRois = GetSelectableRois(image)
+                .Where(roi => roi.type != ROI.Type.Line || (roi.coord == image.Coordinate && App.viewer.ShowROIs)).ToList();
             var selectedRois = selectableRois.Where(r => r != null && r.Selected).Reverse().ToList();
             var unselectedRois = selectableRois.Where(r => r != null && !r.Selected).Reverse().ToList();
 
@@ -544,7 +542,7 @@ namespace BioGTK
 
                 if (ann.type == ROI.Type.Mask)
                 {
-                    if (HitTestMask(ann, e))
+                    if (HitTestMask(ann, e, image))
                     {
                         selectedROI = ann;
                         UpdateView();
@@ -553,7 +551,7 @@ namespace BioGTK
                     continue;
                 }
 
-                if (ann.BoundingBox.Contains(ann.coord, e))
+                if (HitTestRoiBody(ann, e))
                 {
                     selectedROI = ann;
                     UpdateView();
@@ -567,7 +565,7 @@ namespace BioGTK
                 if (ann == null)
                     continue;
 
-                bool hit = ann.type == ROI.Type.Mask ? HitTestMask(ann, e) : ann.BoundingBox.Contains(ann.coord, e);
+                bool hit = ann.type == ROI.Type.Mask ? HitTestMask(ann, e, image) : HitTestRoiBody(ann, e);
                 if (hit)
                 {
                     if (!ctrl)
@@ -606,6 +604,27 @@ namespace BioGTK
 
             Tools.GetTool(Tools.Tool.Type.move).Rectangle = new RectangleD(e.X, e.Y, 0, 0);
             UpdateView();
+        }
+
+        private static bool HitTestRoiBody(ROI roi, PointD world)
+        {
+            if (roi.type != ROI.Type.Line || roi.GetPointCount() != 2)
+                return roi.BoundingBox.Contains(roi.coord, world);
+
+            var view = App.viewer;
+            return HitTestLine(view.ToScreenSpace(world), view.ToScreenSpace(roi.GetPoint(0)),
+                view.ToScreenSpace(roi.GetPoint(1)), ROI.selectBoxSize / 2.0);
+        }
+
+        internal static bool HitTestLine(PointD point, PointD start, PointD end, double tolerance)
+        {
+            double x = end.X - start.X;
+            double y = end.Y - start.Y;
+            double lengthSquared = x * x + y * y;
+            double distanceAlong = lengthSquared > 0
+                ? Math.Clamp(((point.X - start.X) * x + (point.Y - start.Y) * y) / lengthSquared, 0, 1)
+                : 0;
+            return double.Hypot(point.X - start.X - distanceAlong * x, point.Y - start.Y - distanceAlong * y) <= tolerance;
         }
 
         private static IEnumerable<ROI> GetSelectableRois(BioImage image)
@@ -845,13 +864,12 @@ namespace BioGTK
             if (currentTool.type != Tool.Type.point || buts.Event.Button != 1)
                 return;
 
-            ROI an = new ROI();
-            an.type = ROI.Type.Point;
-            an.Points.Clear();
-            an.Points.Add(new PointD(e.X, e.Y));
-            an.coord = App.viewer.GetCoordinate();
-            an.serie = ImageView.SelectedImage.isPyramidal ? App.viewer.Level : ImageView.SelectedImage.series;
-            an.Selected = true;
+            ROI an = new ROI
+            {
+                type = ROI.Type.Point,
+                Points = [e],
+                Selected = true
+            };
             selectedROI = an;
             AddROI(selectedROI);
             UpdateView();
@@ -860,42 +878,31 @@ namespace BioGTK
         // ============================================================================
         // 3. LINE TOOL
         // ============================================================================
+        private ROI? lineInProgress;
+
         public void ToolDown_Line(PointD e, ButtonPressEventArgs buts)
         {
             if (currentTool.type != Tool.Type.line || buts.Event.Button != 1)
                 return;
 
-            selectedROI = new ROI();
-            selectedROI.type = ROI.Type.Line;
-            selectedROI.AddPoint(new PointD(e.X, e.Y));
-            selectedROI.AddPoint(new PointD(e.X + ImageView.SelectedImage.PhysicalSizeX * ROI.selectBoxSize,
-                                           e.Y + ImageView.SelectedImage.PhysicalSizeX * ROI.selectBoxSize));
-            selectedROI.coord = App.viewer.GetCoordinate();
-            selectedROI.serie = ImageView.SelectedImage.isPyramidal ? App.viewer.Level : ImageView.SelectedImage.series;
-            AddROI(selectedROI);
+            foreach (var annotation in GetSelectableRois(ImageView.SelectedImage))
+            {
+                annotation.Selected = false;
+                annotation.selectedPoints?.Clear();
+            }
+
+            var line = new ROI { type = ROI.Type.Line, Selected = true };
+            line.AddPoint(e);
+            line.AddPoint(e);
+            AddROI(line);
+            lineInProgress = line;
+            selectedROI = line;
         }
 
         public void ToolMove_Line(PointD e, MotionNotifyEventArgs buts)
         {
-            if (currentTool.type != Tool.Type.line ||
-                !buts.Event.State.HasFlag(ModifierType.Button1Mask))
-                return;
-
-            if (selectedROI != null)
-            {
-                if (selectedROI.selectedPoints.Count == 1)
-                {
-                    selectedROI.UpdatePoint(new PointD(e.X, e.Y), selectedROI.selectedPoints[0]);
-                    selectedROI.UpdateBoundingBox();
-                    UpdateView();
-                }
-                else
-                {
-                    selectedROI.UpdatePoint(new PointD(e.X, e.Y), 1);
-                    selectedROI.UpdateBoundingBox();
-                    UpdateView();
-                }
-            }
+            if (currentTool.type == Tool.Type.line && buts.Event.State.HasFlag(ModifierType.Button1Mask))
+                UpdateLineEndpoint(e);
         }
 
         public void ToolUp_Line(PointD e, ButtonReleaseEventArgs buts)
@@ -903,110 +910,96 @@ namespace BioGTK
             if (currentTool.type != Tool.Type.line || buts.Event.Button != 1)
                 return;
 
-            if (selectedROI != null && selectedROI.GetPointCount() >= 2)
+            UpdateLineEndpoint(e);
+            lineInProgress = null;
+        }
+
+        private void UpdateLineEndpoint(PointD end)
+        {
+            var image = ImageView.SelectedImage;
+            if (lineInProgress is not { } line || image == null || line.coord != image.Coordinate ||
+                !image.Annotations.Contains(line))
+                return;
+
+            line.UpdatePoint(end, 1);
+            line.UpdateBoundingBox();
+            UpdateView();
+        }
+
+        private ShapeDrag? shapeDrag;
+
+        internal sealed class ShapeDrag(ROI shape, PointD anchor)
+        {
+            internal ROI Shape { get; } = shape;
+
+            internal bool Update(BioImage? image, PointD pointer)
             {
-                selectedROI.UpdatePoint(new PointD(e.X, e.Y), 1);
-                selectedROI.UpdateBoundingBox();
-                selectedROI = null;
-                UpdateView();
+                if (image == null || Shape.coord != image.Coordinate || !image.Annotations.Contains(Shape))
+                    return false;
+
+                Shape.BoundingBox = RectangleDExtensions.FromCorners(anchor, pointer);
+                Shape.Validate();
+                return true;
             }
+        }
+
+        private void BeginShapeDrag(ROI.Type type, PointD anchor)
+        {
+            var shape = new ROI
+            {
+                type = type,
+                BoundingBox = new RectangleD(anchor.X, anchor.Y, 0, 0)
+            };
+            AddROI(shape);
+            shapeDrag = new ShapeDrag(shape, anchor);
+        }
+
+        private void UpdateShapeDrag(ROI.Type type, PointD pointer)
+        {
+            if (shapeDrag is { } drag && drag.Shape.type == type && drag.Update(ImageView.SelectedImage, pointer))
+                UpdateView();
+        }
+
+        private void FinishShapeDrag(ROI.Type type, PointD pointer)
+        {
+            UpdateShapeDrag(type, pointer);
+            shapeDrag = null;
         }
 
         public void ToolDown_Rectangle(PointD e, ButtonPressEventArgs buts)
         {
-            if (currentTool.type != Tool.Type.rect || buts.Event.Button != 1)
-                return;
-
-            selectedROI = new ROI();
-            selectedROI.type = ROI.Type.Rectangle;
-            selectedROI.BoundingBox = new RectangleD(e.X, e.Y, 0, 0); // Start with 0 size
-            selectedROI.coord = App.viewer.GetCoordinate();
-            selectedROI.serie = ImageView.SelectedImage.isPyramidal ? App.viewer.Level : ImageView.SelectedImage.series;
-            AddROI(selectedROI);
+            if (currentTool.type == Tool.Type.rect && buts.Event.Button == 1)
+                BeginShapeDrag(ROI.Type.Rectangle, e);
         }
 
         public void ToolMove_Rectangle(PointD e, MotionNotifyEventArgs buts)
         {
-            if (currentTool.type != Tool.Type.rect ||
-                !buts.Event.State.HasFlag(ModifierType.Button1Mask))
-                return;
-
-            if (selectedROI != null && selectedROI.type == ROI.Type.Rectangle)
-            {
-                selectedROI.BoundingBox = RectangleDExtensions.FromCorners(
-                    new PointD(selectedROI.BoundingBox.X, selectedROI.BoundingBox.Y),
-                    new PointD(e.X, e.Y));
-                UpdateView();
-            }
+            if (currentTool.type == Tool.Type.rect && buts.Event.State.HasFlag(ModifierType.Button1Mask))
+                UpdateShapeDrag(ROI.Type.Rectangle, e);
         }
 
         public void ToolUp_Rectangle(PointD e, ButtonReleaseEventArgs buts)
         {
-            if (currentTool.type != Tool.Type.rect || buts.Event.Button != 1)
-                return;
-
-            if (selectedROI != null && selectedROI.type == ROI.Type.Rectangle)
-            {
-                // Update final rectangle bounds
-                selectedROI.BoundingBox = RectangleDExtensions.FromCorners(
-                    new PointD(selectedROI.BoundingBox.X, selectedROI.BoundingBox.Y),
-                    new PointD(e.X, e.Y));
-
-                // Validate the ROI (might reject if too small)
-                selectedROI.Validate();
-                selectedROI = null;
-                UpdateView();
-            }
+            if (currentTool.type == Tool.Type.rect && buts.Event.Button == 1)
+                FinishShapeDrag(ROI.Type.Rectangle, e);
         }
 
-        // ============================================================================
-        // 5. ELLIPSE TOOL
-        // ============================================================================
         public void ToolDown_Ellipse(PointD e, ButtonPressEventArgs buts)
         {
-            if (currentTool.type != Tool.Type.ellipse || buts.Event.Button != 1)
-                return;
-
-            selectedROI = new ROI();
-            selectedROI.type = ROI.Type.Ellipse;
-            selectedROI.BoundingBox = new RectangleD(e.X, e.Y, 0, 0); // Start with 0 size
-            selectedROI.coord = App.viewer.GetCoordinate();
-            selectedROI.serie = ImageView.SelectedImage.isPyramidal ? App.viewer.Level : ImageView.SelectedImage.series;
-            AddROI(selectedROI);
+            if (currentTool.type == Tool.Type.ellipse && buts.Event.Button == 1)
+                BeginShapeDrag(ROI.Type.Ellipse, e);
         }
 
         public void ToolMove_Ellipse(PointD e, MotionNotifyEventArgs buts)
         {
-            if (currentTool.type != Tool.Type.ellipse ||
-                !buts.Event.State.HasFlag(ModifierType.Button1Mask))
-                return;
-
-            if (selectedROI != null && selectedROI.type == ROI.Type.Ellipse)
-            {
-                selectedROI.BoundingBox = RectangleDExtensions.FromCorners(
-                    new PointD(selectedROI.BoundingBox.X, selectedROI.BoundingBox.Y),
-                    new PointD(e.X, e.Y));
-                UpdateView();
-            }
+            if (currentTool.type == Tool.Type.ellipse && buts.Event.State.HasFlag(ModifierType.Button1Mask))
+                UpdateShapeDrag(ROI.Type.Ellipse, e);
         }
 
         public void ToolUp_Ellipse(PointD e, ButtonReleaseEventArgs buts)
         {
-            if (currentTool.type != Tool.Type.ellipse || buts.Event.Button != 1)
-                return;
-
-            if (selectedROI != null && selectedROI.type == ROI.Type.Ellipse)
-            {
-                // Update final ellipse bounds
-                selectedROI.BoundingBox = RectangleDExtensions.FromCorners(
-                    new PointD(selectedROI.BoundingBox.X, selectedROI.BoundingBox.Y),
-                    new PointD(e.X, e.Y));
-
-                // Validate the ROI (might reject if too small)
-                selectedROI.Validate();
-                selectedROI = null;
-                UpdateView();
-            }
+            if (currentTool.type == Tool.Type.ellipse && buts.Event.Button == 1)
+                FinishShapeDrag(ROI.Type.Ellipse, e);
         }
 
         // ============================================================================
@@ -1160,19 +1153,20 @@ namespace BioGTK
             if (currentTool.type != Tool.Type.text || buts.Event.Button != 1)
                 return;
 
-            selectedROI = new ROI();
-            selectedROI.type = ROI.Type.Label;
-            selectedROI.AddPoint(new PointD(e.X, e.Y));
-            selectedROI.coord = App.viewer.GetCoordinate();
-            selectedROI.serie = ImageView.SelectedImage.isPyramidal ? App.viewer.Level : ImageView.SelectedImage.series;
-
-            // Show text input dialog
-            ti = TextInput.Create();
+            var image = ImageView.SelectedImage;
+            var label = new ROI
+            {
+                type = ROI.Type.Label,
+                coord = image.Coordinate,
+                serie = image.isPyramidal ? App.viewer.Level : image.series,
+                Points = [e]
+            };
+            ti = TextInput.CreateForLabel(label);
             ti.ShowAll();
-            ti.Run();
+            if (ti.Run() != (int)ResponseType.Ok)
+                return;
 
-            AddROI(selectedROI);
-            selectedROI.UpdateBoundingBox();
+            image.Annotations.Add(label);
             UpdateView();
         }
 

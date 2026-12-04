@@ -7,10 +7,13 @@ using ZarrNET.Core.OmeZarr.Metadata;
 using BioGTK;
 using AxisCalibration = BioGTK.ImagePlaybackTiming.AxisCalibration;
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Nodes;
@@ -40,8 +43,9 @@ namespace BioLib
 
         private static readonly object s_labelColorLock = new();
         private static readonly object s_labelPublishLock = new();
+        private static readonly ConditionalWeakTable<ROI, ImportedLabelGrid> s_importedLabelGrids = new();
         private static readonly Random s_labelColorRandom = new(unchecked((int)(DateTime.UtcNow.Ticks ^ Environment.TickCount)));
-        private static readonly Dictionary<int, Color> s_generatedLabelColors = new();
+        private static readonly Dictionary<Int128, Color> s_generatedLabelColors = new();
 
         private sealed record ExportLevelInfo(
             int SourceIndex,
@@ -411,12 +415,9 @@ namespace BioLib
                     {
                         if (useDirectSourceRead)
                         {
-                            using Bitmap tileBitmap = await b.GetTile(
-                                frameIndex, Math.Max(0, sourceLevelIndex), tileX, tileY, actualW, actualH,
-                                new AForge.ZCT(z, srcC, t), true).ConfigureAwait(false);
-
-                            tilePixelFormat = tileBitmap.PixelFormat;
-                            pixelBytes = tileBitmap.Bytes;
+                            (pixelBytes, tilePixelFormat) = await ReadInterleavedTileAsync(b,
+                                frameIndex, sourceLevel, tileX, tileY, actualW, actualH,
+                                new AForge.ZCT(z, srcC, t)).ConfigureAwait(false);
                         }
                         else
                         {
@@ -425,12 +426,10 @@ namespace BioLib
                             int srcW = Math.Max(1, (int)Math.Round(actualW * scaleX));
                             int srcH = Math.Max(1, (int)Math.Round(actualH * scaleY));
 
-                            using Bitmap tileBitmap = await b.GetTile(
-                                frameIndex, 0, srcX, srcY, srcW, srcH,
-                                new AForge.ZCT(z, srcC, t), true).ConfigureAwait(false);
-
-                            tilePixelFormat = tileBitmap.PixelFormat;
-                            pixelBytes = DownsampleBgraNearest(tileBitmap.Bytes, srcW, srcH, actualW, actualH);
+                            var tile = await ReadInterleavedTileAsync(b, frameIndex, 0, srcX, srcY, srcW, srcH,
+                                new AForge.ZCT(z, srcC, t)).ConfigureAwait(false);
+                            tilePixelFormat = tile.Format;
+                            pixelBytes = DownsampleBgraNearest(tile.Bytes, srcW, srcH, actualW, actualH);
                         }
                     }
                     else
@@ -601,9 +600,9 @@ namespace BioLib
                    format == AForge.PixelFormat.Format64bppPArgb;
         }
 
-        // Bio-Formats supplies OME-TIFF color samples in RGB order. OpenSlide returns BGRA.
+        // Native Bio-Formats OME-TIFF tiles use RGB. Flat 24-bit import buffers use BGR.
         private static bool UsesOmeTiffRgbSampleOrder(BioImage image) =>
-            image.openSlideImage == null && image.OpenSlideBase == null &&
+            image.isPyramidal && image.openSlideImage == null && image.OpenSlideBase == null &&
             image.imRead?.getReader()?.GetType().FullName == "loci.formats.in.OMETiffReader";
 
         private static bool IsBGRAFormat(AForge.PixelFormat format)
@@ -649,6 +648,24 @@ namespace BioLib
             public double H            { get; set; }
             /// <summary>Points encoded as "x0,y0 x1,y1 …" (invariant culture).</summary>
             public string Points       { get; set; } = "";
+            // Optional full-resolution X1, Y1, X2, Y2 pixel coordinates for line ROIs.
+            [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+            public double[]? LinePixels { get; set; }
+            // Optional full-resolution X, Y pixel coordinates for point ROIs.
+            [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+            public double[]? PointPixels { get; set; }
+            // Optional full-resolution X, Y pixel coordinates for text label anchors.
+            [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+            public double[]? LabelPixels { get; set; }
+            // Optional full-resolution X, Y, width and height in pixels for rectangles.
+            [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+            public double[]? RectanglePixels { get; set; }
+            // Optional full-resolution X, Y, width and height in pixels of the ellipse bounds.
+            [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+            public double[]? EllipsePixels { get; set; }
+            // Optional full-resolution X, Y pairs for polygon, polyline and freeform vertices.
+            [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+            public double[]? PathPixels { get; set; }
             /// <summary>Stroke colour as "A,R,G,B".</summary>
             public string StrokeColor  { get; set; } = "";
             public double StrokeWidth  { get; set; }
@@ -670,14 +687,20 @@ namespace BioLib
             Recorder.Record(BioLib.Recorder.GetCurrentMethodInfo(), false, b, outputDir);
         }
 
-        internal static void WriteROIs(BioImage b, string outputDir, CancellationToken cancellationToken = default)
-        {
-            var dtos = new List<RoiDto>(b.Annotations.Count);
+        internal static void WriteROIs(BioImage b, string outputDir, CancellationToken cancellationToken = default) =>
+            WriteRoiSnapshot(b, b.Annotations, outputDir, cancellationToken);
 
-            foreach (ROI an in b.Annotations)
+        internal static void WriteRoiSnapshot(BioImage b, IReadOnlyList<ROI> annotations,
+            string outputDir, CancellationToken cancellationToken)
+        {
+            var dtos = new List<RoiDto>(annotations.Count);
+            var annotationGrid = ViewerSpatialCalibration.ForAnnotationBase(b);
+
+            foreach (ROI an in annotations)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (an == null)
+                // Masks are saved as label arrays with their raster data.
+                if (an == null || an.type == ROI.Type.Mask)
                     continue;
 
                 if (!string.IsNullOrWhiteSpace(an.roiID) &&
@@ -698,6 +721,29 @@ namespace BioLib
                     ptSb.Append(pts[i].Y.ToString(CultureInfo.InvariantCulture));
                 }
 
+                bool isPath = an.type is ROI.Type.Polygon or ROI.Type.Polyline or ROI.Type.Freeform;
+                double[]? pixels = null;
+                if (annotationGrid is { } grid &&
+                    ((an.type is (ROI.Type.Point or ROI.Type.Label) && pts.Length == 1) ||
+                     (an.type == ROI.Type.Line && pts.Length == 2) ||
+                     (isPath && pts.Length > 0)))
+                {
+                    pixels = new double[pts.Length * 2];
+                    for (int i = 0; i < pts.Length; i++)
+                    {
+                        var pixel = grid.ToPixel(pts[i]);
+                        pixels[2 * i] = pixel.X;
+                        pixels[2 * i + 1] = pixel.Y;
+                    }
+                }
+                else if (annotationGrid is { } boundsGrid && an.type is (ROI.Type.Rectangle or ROI.Type.Ellipse))
+                {
+                    var bounds = boundsGrid.ToPixel(an.BoundingBox);
+                    pixels = [bounds.X, bounds.Y, bounds.W, bounds.H];
+                }
+                if (pixels != null && !pixels.All(double.IsFinite))
+                    pixels = null;
+
                 dtos.Add(new RoiDto
                 {
                     RoiId       = an.roiID,
@@ -715,6 +761,12 @@ namespace BioLib
                     W           = an.W,
                     H           = an.H,
                     Points      = ptSb.ToString(),
+                    LinePixels  = an.type == ROI.Type.Line ? pixels : null,
+                    PointPixels = an.type == ROI.Type.Point ? pixels : null,
+                    LabelPixels = an.type == ROI.Type.Label ? pixels : null,
+                    RectanglePixels = an.type == ROI.Type.Rectangle ? pixels : null,
+                    EllipsePixels = an.type == ROI.Type.Ellipse ? pixels : null,
+                    PathPixels  = isPath ? pixels : null,
                     StrokeColor = $"{an.strokeColor.A},{an.strokeColor.R},{an.strokeColor.G},{an.strokeColor.B}",
                     StrokeWidth = an.strokeWidth,
                     FillColor   = $"{an.fillColor.A},{an.fillColor.R},{an.fillColor.G},{an.fillColor.B}",
@@ -1081,17 +1133,9 @@ namespace BioLib
                 (Math.Abs(scaleX - 1.0) < 0.0001 && Math.Abs(scaleY - 1.0) < 0.0001);
             if (useNativeRgbLevel)
             {
-                using Bitmap tileBitmap = await image.GetTile(
-                    frameIndex,
-                    levelIndex,
-                    tileX,
-                    tileY,
-                    actualW,
-                    actualH,
-                    new AForge.ZCT(z, logicalChannel, t),
-                    true).ConfigureAwait(false);
-                tilePixelFormat = tileBitmap.PixelFormat;
-                pixelBytes = tileBitmap.Bytes;
+                (pixelBytes, tilePixelFormat) = await ReadInterleavedTileAsync(image,
+                    frameIndex, levelIndex, tileX, tileY, actualW, actualH,
+                    new AForge.ZCT(z, logicalChannel, t)).ConfigureAwait(false);
             }
             else
             {
@@ -1099,17 +1143,10 @@ namespace BioLib
                 int srcY = Math.Max(0, (int)Math.Round(tileY * scaleY));
                 int srcW = Math.Max(1, (int)Math.Round(actualW * scaleX));
                 int srcH = Math.Max(1, (int)Math.Round(actualH * scaleY));
-                using Bitmap tileBitmap = await image.GetTile(
-                    frameIndex,
-                    0,
-                    srcX,
-                    srcY,
-                    srcW,
-                    srcH,
-                    new AForge.ZCT(z, logicalChannel, t),
-                    true).ConfigureAwait(false);
-                tilePixelFormat = tileBitmap.PixelFormat;
-                pixelBytes = DownsampleBgraNearest(tileBitmap.Bytes, srcW, srcH, actualW, actualH);
+                var tile = await ReadInterleavedTileAsync(image, frameIndex, 0, srcX, srcY, srcW, srcH,
+                    new AForge.ZCT(z, logicalChannel, t)).ConfigureAwait(false);
+                tilePixelFormat = tile.Format;
+                pixelBytes = DownsampleBgraNearest(tile.Bytes, srcW, srcH, actualW, actualH);
             }
 
             pixelBytes ??= Array.Empty<byte>();
@@ -1142,6 +1179,22 @@ namespace BioLib
                 (IsBGRAFormat(sourcePixelFormat) || inferredChannelCount == 4 || IsBGRAFormat(tilePixelFormat));
             int srcByteIndex = actualIsBGRA ? 2 - colorSample : colorSample;
             return DeinterleaveChannel(pixelBytes, srcByteIndex, inferredChannelCount, bytesPerSample, pixelCount);
+        }
+
+        private static async Task<(byte[] Bytes, AForge.PixelFormat Format)> ReadInterleavedTileAsync(
+            BioImage image, int frame, int level, int x, int y, int width, int height, AForge.ZCT coordinate)
+        {
+            // Flat imports close their file reader once the complete planes are in memory.
+            if (!image.isPyramidal && (uint)frame < (uint)image.Buffers.Count)
+            {
+                byte[] pixels = await image.GetTileBytesRaw(frame, level, x, y, width, height, coordinate).ConfigureAwait(false);
+                return (pixels, image.Buffers[frame].PixelFormat);
+            }
+
+            using var tile = await image.GetTile(frame, level, x, y, width, height, coordinate, true).ConfigureAwait(false);
+            if (tile == null)
+                throw new InvalidDataException($"Could not read the RGB tile at Z={coordinate.Z}, C={coordinate.C}, T={coordinate.T}, level {level}.");
+            return (tile.Bytes, tile.PixelFormat);
         }
 
         private static int GetExportChannelCount(BioImage image, bool interleaved, int bands)
@@ -1334,7 +1387,9 @@ namespace BioLib
         /// list of <see cref="ROI"/> objects.  Returns an empty list when no
         /// sidecar file exists.
         /// </summary>
-        public static List<ROI> LoadROIs(string zarrDir)
+        public static List<ROI> LoadROIs(string zarrDir) => LoadROIs(zarrDir, null);
+
+        internal static List<ROI> LoadROIs(string zarrDir, BioImage? image)
         {
             var result = new List<ROI>();
             string path = Path.Combine(zarrDir, RoiFileName);
@@ -1347,6 +1402,7 @@ namespace BioLib
             if (dtos == null)
                 return result;
 
+            var annotationGrid = image == null ? null : ViewerSpatialCalibration.ForAnnotationBase(image);
             foreach (var dto in dtos)
             {
                 if (!string.IsNullOrWhiteSpace(dto.RoiId) &&
@@ -1355,11 +1411,15 @@ namespace BioLib
                     continue;
                 }
 
+                var type = (ROI.Type)Enum.Parse(typeof(ROI.Type), dto.Type);
+                if (type == ROI.Type.Mask)
+                    continue;
+
                 var an = new ROI
                 {
                     roiID      = dto.RoiId,
                     roiName    = dto.RoiName,
-                    type       = (ROI.Type)Enum.Parse(typeof(ROI.Type), dto.Type),
+                    type       = type,
                     id         = dto.Id,
                     shapeIndex = dto.ShapeIndex,
                     Text       = dto.Text,
@@ -1389,11 +1449,41 @@ namespace BioLib
                         int.Parse(fc[2]), int.Parse(fc[3]));
                 }
 
-                // Restore points then bounding box
-                if (!string.IsNullOrEmpty(dto.Points))
-                    an.AddPoints(an.stringToPoints(dto.Points));
+                double[]? pixels = an.type switch
+                {
+                    ROI.Type.Point when dto.PointPixels is { Length: 2 } => dto.PointPixels,
+                    ROI.Type.Label when dto.LabelPixels is { Length: 2 } => dto.LabelPixels,
+                    ROI.Type.Line when dto.LinePixels is { Length: 4 } => dto.LinePixels,
+                    ROI.Type.Polygon or ROI.Type.Polyline or ROI.Type.Freeform
+                        when dto.PathPixels is { Length: > 0 } vertices && vertices.Length % 2 == 0 => vertices,
+                    _ => null
+                };
+                if (an.type is ROI.Type.Rectangle or ROI.Type.Ellipse)
+                {
+                    var bounds = an.type == ROI.Type.Rectangle ? dto.RectanglePixels : dto.EllipsePixels;
+                    an.BoundingBox = annotationGrid is { } boundsGrid &&
+                        bounds is [var x, var y, var width, var height] && bounds.All(double.IsFinite)
+                        ? boundsGrid.ToWorld(new RectangleD(x, y, width, height))
+                        : new RectangleD(dto.X, dto.Y, dto.W, dto.H);
+                }
+                else if (annotationGrid is { } grid && pixels != null && pixels.All(double.IsFinite))
+                {
+                    var points = new List<PointD>(pixels.Length / 2);
+                    for (int i = 0; i < pixels.Length; i += 2)
+                        points.Add(grid.ToWorld(new PointD(pixels[i], pixels[i + 1])));
+                    an.Points = points;
+                }
+                else if (an.type is (ROI.Type.Point or ROI.Type.Label) && !string.IsNullOrEmpty(dto.Points))
+                {
+                    an.Points = an.stringToPoints(dto.Points).ToList();
+                }
+                else
+                {
+                    if (!string.IsNullOrEmpty(dto.Points))
+                        an.AddPoints(an.stringToPoints(dto.Points));
 
-                an.BoundingBox = new AForge.RectangleD(dto.X, dto.Y, dto.W, dto.H);
+                    an.BoundingBox = new AForge.RectangleD(dto.X, dto.Y, dto.W, dto.H);
+                }
 
                 result.Add(an);
             }
@@ -1444,44 +1534,79 @@ namespace BioLib
             int sizeT = Math.Max(1, image.SizeT);
             int sizeC = Math.Max(1, image.SizeC);
             int sizeZ = Math.Max(1, image.SizeZ);
-            var labelColors = new Dictionary<int, AForge.Color>();
-            var roiEntries = new List<(ROI Roi, int LabelId)>();
-
+            var layers = new Dictionary<string, List<LabelAnnotation>>(StringComparer.Ordinal);
+            int annotationNumber = 0;
             foreach (var roi in labelRois)
             {
                 ct.ThrowIfCancellationRequested();
-                int labelId = ParseLabelId(roi.Text, roiEntries.Count + 1);
-                if (labelId <= 0)
-                    continue;
-
-                roiEntries.Add((roi, labelId));
-
-                if (!labelColors.ContainsKey(labelId))
+                bool imported = roi.roiID?.StartsWith("zarr-label:", StringComparison.Ordinal) == true;
+                string name = imported && !string.IsNullOrEmpty(roi.roiName) ? roi.roiName : "0";
+                Int128 id;
+                if (!Int128.TryParse(roi.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out id))
                 {
-                    var col = roi.fillColor;
-                    if (col.A == 0)
-                        col = roi.strokeColor;
-                    if (col.A == 0)
-                        col = GetFallbackLabelColor(labelId);
-                    labelColors[labelId] = col;
+                    if (imported)
+                        throw new InvalidDataException($"Imported label '{roi.Text}' has no integer ID.");
+                    id = annotationNumber + 1;
                 }
+                if (id < long.MinValue || id > ulong.MaxValue)
+                    throw new InvalidDataException($"Label ID {id.ToString(CultureInfo.InvariantCulture)} is outside the Zarr 64-bit integer range.");
+                annotationNumber++;
+                var color = roi.fillColor;
+                if (!imported && color.A == 0)
+                    color = roi.strokeColor.A == 0 ? GetFallbackLabelColor(id) : roi.strokeColor;
+                if (!layers.TryGetValue(name, out var annotations))
+                    layers.Add(name, annotations = new List<LabelAnnotation>());
+                annotations.Add(new LabelAnnotation(roi, id, color));
             }
 
-            if (labelColors.Count == 0)
-                return;
+            var layerNames = new HashSet<string>(layers.Keys, StringComparer.OrdinalIgnoreCase);
+            if (layerNames.Count != layers.Count)
+                throw new InvalidDataException("Label layer names must differ by more than case.");
+            foreach (string name in layers.Keys)
+            {
+                var parts = name.Split('/');
+                if (parts.Any(part => string.IsNullOrWhiteSpace(part) || part.StartsWith('.') || part.EndsWith('.') ||
+                                      part.EndsWith(' ') || part.Equals("zarr.json", StringComparison.OrdinalIgnoreCase) ||
+                                      part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || part.Contains('\\')))
+                    throw new InvalidDataException($"Label layer '{name}' is not a valid store path.");
+                for (int i = 1; i < parts.Length; i++)
+                    if (layerNames.Contains(string.Join("/", parts, 0, i)))
+                        throw new InvalidDataException($"Label layer '{name}' is nested inside another label image.");
+            }
+
+            // Signed and unsigned extrema cannot coexist in a single Zarr array.
+            foreach (var (name, annotations) in layers.ToArray())
+            {
+                if (!annotations.Any(entry => entry.LabelId < 0) || !annotations.Any(entry => entry.LabelId > long.MaxValue))
+                    continue;
+
+                var unsigned = annotations.Where(entry => entry.LabelId > long.MaxValue).ToList();
+                annotations.RemoveAll(entry => entry.LabelId > long.MaxValue);
+                string unsignedName = name + "-unsigned";
+                for (int suffix = 2; layerNames.Any(existing => existing.Equals(unsignedName, StringComparison.OrdinalIgnoreCase) ||
+                         existing.StartsWith(unsignedName + "/", StringComparison.OrdinalIgnoreCase)); suffix++)
+                    unsignedName = name + "-unsigned-" + suffix.ToString(CultureInfo.InvariantCulture);
+                layerNames.Add(unsignedName);
+                layers.Add(unsignedName, unsigned);
+            }
 
             var exportLevels = BuildExportLevels(image);
             using var store = new ZarrNET.Core.Zarr.Store.LocalFileSystemStore(outputDir);
             await ZarrNET.Core.Zarr.ZarrGroup.OpenRootAsync(store, ct).ConfigureAwait(false);
             string labelsPath = Path.GetFullPath(Path.Combine(outputDir, "labels"));
-            string staging = Path.Combine(labelsPath, $".biogtk-labels-{Guid.NewGuid():N}");
+            string staging = Path.Combine(Path.GetDirectoryName(labelsPath)!, $".biogtk-labels-{Guid.NewGuid():N}");
             bool includeV2 = File.Exists(Path.Combine(outputDir, ".zgroup"));
             Directory.CreateDirectory(staging);
             try
             {
-                await WriteLabelPyramidAsync(staging, outputDir, image, baseWidth, baseHeight, sizeT, sizeC, sizeZ,
-                    exportLevels, roiEntries, labelColors, includeV2, ct).ConfigureAwait(false);
-                PublishLabelPyramid(staging, labelsPath, includeV2, ct);
+                foreach (var (name, annotations) in layers)
+                {
+                    string layerPath = Path.Combine(staging, name);
+                    Directory.CreateDirectory(layerPath);
+                    await WriteLabelPyramidAsync(layerPath, name, outputDir, image, sizeT, sizeC,
+                        sizeZ, exportLevels, annotations, includeV2, ct).ConfigureAwait(false);
+                }
+                PublishLabelPyramids(staging, labelsPath, layers.Keys.ToArray(), includeV2, ct);
             }
             finally
             {
@@ -1492,31 +1617,85 @@ namespace BioLib
             Recorder.Record(BioLib.Recorder.GetCurrentMethodInfo(), false, image, outputDir, labelRois.Count);
         }
 
+        private readonly record struct LabelAnnotation(ROI Roi, Int128 LabelId, Color Color);
+
+        private readonly record struct LabelEncoding(string DataType, string V2Type, int Size, Int128 Fill)
+        {
+            public static LabelEncoding For(IEnumerable<Int128> labels)
+            {
+                var ids = labels.ToHashSet();
+                Int128 fill = 0;
+                while (ids.Contains(fill))
+                    fill++;
+                Int128 min = ids.Min();
+                Int128 max = Int128.Max(ids.Max(), fill);
+                if (min >= short.MinValue && max <= short.MaxValue)
+                    return new("int16", "<i2", 2, fill);
+                if (min >= 0 && max <= ushort.MaxValue)
+                    return new("uint16", "<u2", 2, fill);
+                if (min >= int.MinValue && max <= int.MaxValue)
+                    return new("int32", "<i4", 4, fill);
+                if (min >= 0 && max <= uint.MaxValue)
+                    return new("uint32", "<u4", 4, fill);
+                return max <= long.MaxValue ? new("int64", "<i8", 8, fill) : new("uint64", "<u8", 8, fill);
+            }
+        }
+
+        private static object JsonLabelId(Int128 id) => id <= long.MaxValue ? (object)(long)id : (ulong)id;
+
         private static async System.Threading.Tasks.Task WriteLabelPyramidAsync(
-            string staging, string imageRoot, BioImage image, int baseWidth, int baseHeight, int sizeT, int sizeC, int sizeZ,
-            List<ExportLevelInfo> exportLevels, List<(ROI Roi, int LabelId)> roiEntries,
-            Dictionary<int, AForge.Color> labelColors, bool includeV2, CancellationToken ct)
+            string staging, string layerName, string imageRoot, BioImage image, int sizeT,
+            int sizeC, int sizeZ, List<ExportLevelInfo> exportLevels, List<LabelAnnotation> annotations,
+            bool includeV2, CancellationToken ct)
         {
             using var store = new ZarrNET.Core.Zarr.Store.LocalFileSystemStore(staging);
+            var labelColors = new Dictionary<Int128, Color>();
+            foreach (var annotation in annotations)
+                labelColors.TryAdd(annotation.LabelId, annotation.Color);
+
+            var encoding = LabelEncoding.For(labelColors.Keys);
+            // A visible zero needs a different fill. A transparent palette entry hides it
+            // inside written tiles as well as in missing chunks.
+            if (encoding.Fill != 0)
+                labelColors.Add(encoding.Fill, default);
+            string sourcePath = string.Concat(Enumerable.Repeat("../", layerName.Split('/').Length + 1));
             var colors = labelColors
                 .OrderBy(kv => kv.Key)
                 .Select(kv => new Dictionary<string, object?>
                 {
-                    ["label-value"] = kv.Key,
+                    ["label-value"] = JsonLabelId(kv.Key),
                     ["rgba"] = new int[] { kv.Value.R, kv.Value.G, kv.Value.B, kv.Value.A }
                 })
                 .ToArray();
 
+            var parent = ReadLabelParentMultiscale(imageRoot, exportLevels.Count);
+            var parentMetadata = parent is { } recorded
+                ? OmeAttributesParser.ParseMultiscales(JsonSerializer.SerializeToElement(new { multiscales = new[] { recorded } })).FirstOrDefault()
+                : null;
+            var parentAxes = parentMetadata?.GetIntrinsicAxes() ?? Array.Empty<AxisMetadata>();
+            var origin = image.Volume.Location;
+            var parentGrids = exportLevels.Select((level, index) =>
+            {
+                var x = ParentAxis(index, "x") ?? SpatialAxis(level.PhysicalSizeX, origin.X);
+                var y = ParentAxis(index, "y") ?? SpatialAxis(level.PhysicalSizeY, origin.Y);
+                return new LabelSpatialGrid(level.SizeX, level.SizeY, x.Scale, y.Scale, x.Origin ?? 0, y.Origin ?? 0);
+            }).ToArray();
+            var imported = annotations.Select(entry =>
+                s_importedLabelGrids.TryGetValue(entry.Roi, out var grid) ? grid : null).FirstOrDefault(grid => grid != null);
+            var grids = imported == null ? parentGrids : parentGrids.Select(imported.AtLevel).ToArray();
+            bool canReuseParent = parentAxes.Select(axis => axis.Name).SequenceEqual(new[] { "t", "c", "z", "y", "x" }) &&
+                grids.SequenceEqual(parentGrids) &&
+                Enumerable.Range(0, grids.Length).All(index => ParentAxis(index, "x") != null && ParentAxis(index, "y") != null);
+            string? timeUnit = ParentAxis(0, "t")?.Unit;
             var labelAxes = new object[]
             {
-                new { name = "t", type = "time" },
+                string.IsNullOrEmpty(timeUnit) ? (object)new { name = "t", type = "time" } : new { name = "t", type = "time", unit = timeUnit },
                 new { name = "c", type = "channel" },
                 new { name = "z", type = "space", unit = "micrometer" },
                 new { name = "y", type = "space", unit = "micrometer" },
                 new { name = "x", type = "space", unit = "micrometer" }
             };
 
-            var parent = ReadLabelParentMultiscale(imageRoot, exportLevels.Count);
             var labelImageGroupDoc = new Dictionary<string, object?>
             {
                 ["version"] = "0.5",
@@ -1526,7 +1705,7 @@ namespace BioLib
                     ["version"] = "0.5",
                     ["source"] = new Dictionary<string, object?>
                     {
-                        ["image"] = "../../"
+                        ["image"] = sourcePath
                     },
                     ["colors"] = colors,
                     ["properties"] = Array.Empty<object>()
@@ -1544,21 +1723,24 @@ namespace BioLib
             }, ct).ConfigureAwait(false);
 
             var labelImageGroup = await ZarrNET.Core.Zarr.ZarrGroup.OpenRootAsync(store, ct).ConfigureAwait(false);
-            var planes = roiEntries.ToLookup(entry => (
+            var planes = annotations.ToLookup(entry => (
                 T: Math.Clamp(entry.Roi.coord.T, 0, sizeT - 1),
                 C: Math.Clamp(entry.Roi.coord.C, 0, sizeC - 1),
                 Z: Math.Clamp(entry.Roi.coord.Z, 0, sizeZ - 1)));
 
             for (int levelIndex = 0; levelIndex < exportLevels.Count; levelIndex++)
             {
-                var exportLevel = exportLevels[levelIndex];
-                int levelWidth = exportLevel.SizeX;
-                int levelHeight = exportLevel.SizeY;
+                var labelGrid = grids[levelIndex];
+                int levelWidth = labelGrid.Width;
+                int levelHeight = labelGrid.Height;
                 ct.ThrowIfCancellationRequested();
+                var original = parentGrids[0];
                 var rasterScale = new LabelRasterScale(
-                    levelWidth / (double)baseWidth, levelHeight / (double)baseHeight,
-                    image.Volume.Location.X, image.Volume.Location.Y,
-                    exportLevel.PhysicalSizeX, exportLevel.PhysicalSizeY);
+                    original.PixelX / labelGrid.PixelX, original.PixelY / labelGrid.PixelY,
+                    (original.OriginX - labelGrid.OriginX) / labelGrid.PixelX,
+                    (original.OriginY - labelGrid.OriginY) / labelGrid.PixelY,
+                    labelGrid.OriginX, labelGrid.OriginY, labelGrid.PixelX, labelGrid.PixelY);
+
                 long[] shape = { sizeT, sizeC, sizeZ, levelHeight, levelWidth };
                 int[] chunkShape = { 1, 1, 1, Math.Min(512, levelHeight), Math.Min(512, levelWidth) };
                 var levelArrayDoc = new
@@ -1566,7 +1748,7 @@ namespace BioLib
                     zarr_format = 3,
                     node_type = "array",
                     shape,
-                    data_type = "int16",
+                    data_type = encoding.DataType,
                     chunk_grid = new
                     {
                         name = "regular",
@@ -1580,22 +1762,12 @@ namespace BioLib
                         name = "default",
                         configuration = new { separator = "/" }
                     },
-                    fill_value = 0,
+                    fill_value = JsonLabelId(encoding.Fill),
                     dimension_names = new[] { "t", "c", "z", "y", "x" },
                     codecs = new object[]
                     {
-                        new
-                        {
-                            name = "blosc",
-                            configuration = new
-                            {
-                                cname = "lz4",
-                                clevel = 5,
-                                shuffle = "byteshuffle",
-                                typesize = 2,
-                                blocksize = 0
-                            }
-                        }
+                        new { name = "bytes", configuration = new { endian = "little" } },
+                        new { name = "gzip", configuration = new { level = 5 } }
                     }
                 };
 
@@ -1603,7 +1775,7 @@ namespace BioLib
                 await WriteJsonAsync(store, $"{levelName}/zarr.json", levelArrayDoc, ct).ConfigureAwait(false);
                 var labelArray = await labelImageGroup.OpenArrayAsync(levelName, ct).ConfigureAwait(false);
                 await WriteLabelTilesAsync(labelArray, planes, levelWidth, levelHeight, chunkShape[4], chunkShape[3],
-                    rasterScale, ct).ConfigureAwait(false);
+                    rasterScale, encoding, ct).ConfigureAwait(false);
                 if (includeV2)
                 {
                     string levelPath = Path.Combine(staging, levelName);
@@ -1613,9 +1785,9 @@ namespace BioLib
                         zarr_format = 2,
                         shape,
                         chunks = chunkShape,
-                        dtype = "<i2",
-                        compressor = new { id = "blosc", cname = "lz4", clevel = 5, shuffle = 1, blocksize = 0 },
-                        fill_value = 0,
+                        dtype = encoding.V2Type,
+                        compressor = new { id = "gzip", level = 5 },
+                        fill_value = JsonLabelId(encoding.Fill),
                         order = "C",
                         filters = (object?)null,
                         dimension_separator = "/"
@@ -1636,7 +1808,7 @@ namespace BioLib
                         ["version"] = "0.4",
                         ["source"] = new Dictionary<string, object?>
                         {
-                            ["image"] = "../../"
+                            ["image"] = sourcePath
                         },
                         ["colors"] = colors,
                         ["properties"] = Array.Empty<object>()
@@ -1650,12 +1822,12 @@ namespace BioLib
 
             object[] LabelMultiscales(string version)
             {
-                if (parent is { } source)
+                if (canReuseParent && parent is { } source)
                 {
                     var multiscale = new Dictionary<string, object>
                     {
                         ["version"] = version,
-                        ["name"] = "0",
+                        ["name"] = layerName,
                         ["axes"] = source.GetProperty("axes"),
                         ["datasets"] = source.GetProperty("datasets")
                     };
@@ -1663,17 +1835,37 @@ namespace BioLib
                         multiscale["coordinateTransformations"] = groupTransforms;
                     return [multiscale];
                 }
-                return [new { version, name = "0", axes = labelAxes, datasets = BuildExportDatasets(exportLevels) }];
+                var calibration = grids.Select((grid, index) => new ExportLevelCalibration(ParentAxis(index, "t"),
+                    ParentAxis(index, "z") ?? SpatialAxis(exportLevels[index].PhysicalSizeZ, origin.Z),
+                    SpatialAxis(grid.PixelY, grid.OriginY), SpatialAxis(grid.PixelX, grid.OriginX))).ToArray();
+                return [new { version, name = layerName, axes = labelAxes, datasets = BuildExportDatasets(exportLevels, calibration) }];
             }
+
+            AxisCalibration? ParentAxis(int index, string name)
+            {
+                if (parentMetadata == null)
+                    return null;
+                var dataset = parentMetadata.Datasets[index];
+                if (dataset.CoordinateTransformations?.Length is not > 0 && parentMetadata.CoordinateTransformations?.Length is not > 0)
+                    return null;
+                var axis = ImagePlaybackTiming.ReadZarrAxis(parentAxes, dataset.CoordinateTransformations,
+                    parentMetadata.CoordinateTransformations, name);
+                return name == "t" ? axis : InMicrometers(axis);
+            }
+
+            static AxisCalibration SpatialAxis(double scale, double offset) =>
+                new("micrometer", NormalizePhysicalSize(scale), double.IsFinite(offset) ? offset : null);
         }
 
         private static JsonElement? ReadLabelParentMultiscale(string imageRoot, int levelCount)
         {
             try
             {
-                using var document = JsonDocument.Parse(File.ReadAllText(Path.Combine(imageRoot, "zarr.json")));
-                if (document.RootElement.ValueKind != JsonValueKind.Object ||
-                    !document.RootElement.TryGetProperty("attributes", out var attributes) ||
+                string modern = Path.Combine(imageRoot, "zarr.json");
+                bool v3 = File.Exists(modern);
+                using var document = JsonDocument.Parse(File.ReadAllText(v3 ? modern : Path.Combine(imageRoot, ".zattrs")));
+                var attributes = document.RootElement;
+                if (attributes.ValueKind != JsonValueKind.Object || (v3 && !attributes.TryGetProperty("attributes", out attributes)) ||
                     GetCanonicalMultiscale(attributes) is not { } multiscale ||
                     !multiscale.TryGetProperty("datasets", out var datasets) || datasets.ValueKind != JsonValueKind.Array ||
                     datasets.GetArrayLength() != levelCount)
@@ -1693,42 +1885,67 @@ namespace BioLib
             }
         }
 
-        private static void PublishLabelPyramid(string staging, string labelsPath, bool includeV2, CancellationToken ct)
+        private static void PublishLabelPyramids(string staging, string labelsPath, string[] layerNames,
+            bool includeV2, CancellationToken ct)
         {
-            string destination = Path.Combine(labelsPath, "0");
-            string backup = staging + "-previous";
-            string groupDocument = JsonSerializer.Serialize(new
+            WriteText(Path.Combine(staging, "zarr.json"), JsonSerializer.Serialize(new
             {
                 zarr_format = 3,
                 node_type = "group",
-                attributes = new { ome = new { version = "0.5", labels = new[] { "0" } } }
-            });
+                attributes = new { ome = new { version = "0.5", labels = layerNames } }
+            }));
+            string[] catalogueFiles = includeV2 ? [".zgroup", ".zattrs", "zarr.json"] : ["zarr.json"];
+            if (includeV2)
+            {
+                WriteText(Path.Combine(staging, ".zgroup"), JsonSerializer.Serialize(new { zarr_format = 2 }));
+                WriteText(Path.Combine(staging, ".zattrs"), JsonSerializer.Serialize(new { labels = layerNames }));
+            }
 
+            string backup = staging + "-previous";
             lock (s_labelPublishLock)
             {
                 ct.ThrowIfCancellationRequested();
-                bool replaceExisting = Directory.Exists(destination);
-                if (replaceExisting)
-                    Directory.Move(destination, backup);
-                bool published = false;
+                if (Directory.Exists(labelsPath) && ZarrMosaicFieldLog.IsLink(labelsPath))
+                    throw new IOException("The Zarr labels folder uses a symbolic link.");
+                Directory.CreateDirectory(labelsPath);
+                var undo = new Stack<Action>();
                 try
                 {
-                    Directory.Move(staging, destination);
-                    published = true;
-                    if (includeV2)
+                    foreach (string name in layerNames)
                     {
-                        WriteText(Path.Combine(labelsPath, ".zgroup"), JsonSerializer.Serialize(new { zarr_format = 2 }));
-                        WriteText(Path.Combine(labelsPath, ".zattrs"), JsonSerializer.Serialize(new { labels = new[] { "0" } }));
+                        string destination = Path.Combine(labelsPath, name);
+                        for (string? parent = destination; parent != labelsPath; parent = Path.GetDirectoryName(parent))
+                            if (Path.Exists(parent) && ZarrMosaicFieldLog.IsLink(parent!))
+                                throw new IOException($"Zarr label layer '{name}' uses a symbolic link.");
+                        Publish(name, Directory.Exists, Directory.Move);
                     }
-                    WriteText(Path.Combine(labelsPath, "zarr.json"), groupDocument);
+                    foreach (string file in catalogueFiles)
+                        Publish(file, File.Exists, File.Move);
                 }
                 catch
                 {
-                    if (published)
-                        Directory.Move(destination, staging);
-                    if (replaceExisting)
-                        Directory.Move(backup, destination);
+                    while (undo.TryPop(out var restore))
+                        restore();
+                    if (Directory.Exists(backup))
+                        Directory.Delete(backup, recursive: true);
                     throw;
+                }
+
+                void Publish(string key, Func<string, bool> exists, Action<string, string> move)
+                {
+                    string destination = Path.Combine(labelsPath, key);
+                    if (exists(destination))
+                    {
+                        string previous = Path.Combine(backup, key);
+                        Directory.CreateDirectory(Path.GetDirectoryName(previous)!);
+                        move(destination, previous);
+                        undo.Push(() => move(previous, destination));
+                    }
+
+                    string source = Path.Combine(staging, key);
+                    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                    move(source, destination);
+                    undo.Push(() => move(destination, source));
                 }
             }
 
@@ -1738,7 +1955,7 @@ namespace BioLib
 
         private static void CopyV2LabelChunks(string levelPath, CancellationToken cancellationToken)
         {
-            // The v2 label array uses the same chunk shape and Blosc codec as v3.
+            // The v2 label array uses the same chunk shape and GZip codec as v3.
             string chunks = Path.Combine(levelPath, "c");
             if (!Directory.Exists(chunks))
                 return;
@@ -1757,166 +1974,499 @@ namespace BioLib
         /// Loads OME-Zarr label arrays as temporary mask overlays for display.
         /// These overlays are not part of the saved ROI sidecar.
         /// </summary>
-        public static async System.Threading.Tasks.Task<List<ROI>> LoadLabelOverlaysAsync(BioImage image, string? sourceOverride = null)
+        public static System.Threading.Tasks.Task<List<ROI>> LoadLabelOverlaysAsync(BioImage image, string? sourceOverride = null) =>
+            image == null ? System.Threading.Tasks.Task.FromResult(new List<ROI>()) :
+                LoadLabelOverlaysAsync(CaptureLabelOverlaySource(image, sourceOverride), CancellationToken.None);
+
+        internal readonly record struct LabelOverlaySource(string Path, double PhysicalX, double PhysicalY,
+            double OriginX, double OriginY, int Channels, OmeZarrReader? Reader);
+
+        internal static LabelOverlaySource CaptureLabelOverlaySource(BioImage image, string? sourceOverride)
+        {
+            string path = sourceOverride ?? image.file;
+            if (string.IsNullOrWhiteSpace(path))
+                path = image.Filename;
+            var reader = string.Equals(path?.TrimEnd('/'), image.SourceFile.TrimEnd('/'), StringComparison.Ordinal)
+                ? image.zarrReader : null;
+            return new(path ?? string.Empty, GetRootPhysicalSizeX(image), GetRootPhysicalSizeY(image),
+                image.Volume.Location.X, image.Volume.Location.Y, image.SizeC, reader);
+        }
+
+        internal static async System.Threading.Tasks.Task<List<ROI>> LoadLabelOverlaysAsync(LabelOverlaySource source, CancellationToken ct)
         {
             var overlays = new List<ROI>();
-
-            if (image == null)
-                return overlays;
-
-            string source = sourceOverride ?? image.file;
-            if (string.IsNullOrWhiteSpace(source))
-                source = image.Filename;
-
-            if (string.IsNullOrWhiteSpace(source) ||
-                (!source.Contains(".zarr", StringComparison.OrdinalIgnoreCase) && !Directory.Exists(source)))
-                return overlays;
-
             try
             {
-                var reader = await OmeZarrReader.OpenAsync(source).ConfigureAwait(false);
-                var imageNode = await reader.AsMultiscaleImageAsync().ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                await PopulateLabelOverlaysAsync(source, overlays, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                return overlays;
+            }
+            catch
+            {
+                foreach (var overlay in overlays)
+                    overlay.Dispose();
+                throw;
+            }
+        }
 
-                if (!await imageNode.HasLabelsAsync().ConfigureAwait(false))
-                    return overlays;
+        private static async System.Threading.Tasks.Task PopulateLabelOverlaysAsync(LabelOverlaySource input, List<ROI> overlays, CancellationToken ct)
+        {
+            string source = input.Path;
+            if (string.IsNullOrWhiteSpace(source))
+                return;
 
-                var labelGroup = await imageNode.OpenLabelsAsync().ConfigureAwait(false);
-                foreach (var labelName in labelGroup.LabelNames)
+            string localPath = Uri.TryCreate(source, UriKind.Absolute, out var uri) && uri.IsFile ? uri.LocalPath : source;
+            bool isLocal = Directory.Exists(localPath);
+            string storePath = uri is { IsFile: false } ? uri.AbsolutePath : localPath;
+            var sharedReader = uri is { Scheme: "http" or "https" or "s3" } ? input.Reader : null;
+            if (sharedReader == null && !storePath.Contains(".zarr", StringComparison.OrdinalIgnoreCase) &&
+                !(isLocal && (File.Exists(Path.Combine(localPath, "zarr.json")) || File.Exists(Path.Combine(localPath, ".zgroup")))))
+                return;
+            if (!isLocal && File.Exists(localPath))
+                return;
+
+            using var localStore = isLocal ? new ZarrNET.Core.Zarr.Store.LocalFileSystemStore(localPath) : null;
+            using var openedReader = sharedReader != null ? null : localStore == null
+                ? await OmeZarrReader.OpenAsync(source, ct).ConfigureAwait(false)
+                : await OmeZarrReader.OpenAsync(localStore, ct).ConfigureAwait(false);
+            var reader = sharedReader ?? openedReader!;
+            LabelGroupNode? catalogue = null;
+            Exception? catalogueError = null;
+            if (reader.RootNodeType is OmeAttributesParser.OmeNodeType.MultiscaleImage or
+                OmeAttributesParser.OmeNodeType.LabelImage or OmeAttributesParser.OmeNodeType.Bioformats2RawCollection or
+                OmeAttributesParser.OmeNodeType.Scene)
+            {
+                var imageNode = await reader.AsMultiscaleImageAsync(ct).ConfigureAwait(false);
+                if (await imageNode.HasLabelsAsync(ct).ConfigureAwait(false))
                 {
                     try
                     {
-                        var labelNode = await labelGroup.OpenLabelAsync(labelName).ConfigureAwait(false);
-                        var multiscale = labelNode.Multiscales.FirstOrDefault();
-                        if (multiscale == null || multiscale.Datasets.Length == 0)
-                            continue;
-
-                        var level = await labelNode.OpenResolutionLevelAsync(datasetIndex: 0).ConfigureAwait(false);
-                        var axes = level.EffectiveAxes;
-                        var rawShape = level.Shape;
-                        var shape = rawShape;
-                        bool hasLeadingSingletonT = shape.Length == axes.Length + 1 && shape[0] == 1;
-                        if (hasLeadingSingletonT)
-                        {
-                            // Local Zarr label exports currently include an
-                            // extra leading singleton t dimension even though
-                            // the label metadata only exposes c/z/y/x axes.
-                            // Normalize that here so existing saved datasets
-                            // can be read without misaligning axes and shape.
-                            shape = shape.Skip(1).ToArray();
-                        }
-
-                        int sizeX = GetAxisSizeStatic(axes, shape, "x");
-                        int sizeY = GetAxisSizeStatic(axes, shape, "y");
-                        int sizeZ = Math.Max(1, GetAxisSizeStatic(axes, shape, "z", 1));
-                        int sizeC = Math.Max(1, GetAxisSizeStatic(axes, shape, "c", 1));
-                        int sizeT = Math.Max(1, GetAxisSizeStatic(axes, shape, "t", 1));
-
-                        if (sizeX <= 0 || sizeY <= 0)
-                            continue;
-
-                        double physX = GetRootPhysicalSizeX(image);
-                        double physY = GetRootPhysicalSizeY(image);
-                        double stageX = image.Volume.Location.X;
-                        double stageY = image.Volume.Location.Y;
-                        if (ReadLabelSpatialAxis(level, "x") is { } x)
-                            (physX, stageX) = x;
-                        if (ReadLabelSpatialAxis(level, "y") is { } y)
-                            (physY, stageY) = y;
-
-                        try
-                        {
-                            int shapeIdx = 0;
-                            for (int t = 0; t < sizeT; t++)
-                            {
-                                for (int z = 0; z < sizeZ; z++)
-                                {
-                                    for (int c = 0; c < sizeC; c++)
-                                    {
-                                        int sourceC = c;
-                                        int viewerC = c;
-                                        if (sizeZ == 1 && sizeC == 1 && sizeT == 1 && image.SizeC > 1)
-                                            viewerC = image.SizeC - 1;
-
-                                        var regionData = await level.ReadTileAsync(
-                                            0,
-                                            0,
-                                            sizeX,
-                                            sizeY,
-                                            z: z,
-                                            c: sourceC,
-                                            t: t).ConfigureAwait(false);
-                                        if (regionData == null || regionData.Data == null || regionData.Data.Length == 0)
-                                            continue;
-
-                                        GetRegionDimensions(regionData, sizeX, sizeY, out int planeW, out int planeH);
-                                        if (planeW <= 0 || planeH <= 0)
-                                            continue;
-
-                                        int totalPixels = planeW * planeH;
-                                        if (totalPixels <= 0)
-                                            continue;
-
-                                        int bytesPerPixel = Math.Max(1, regionData.Data.Length / totalPixels);
-                                        var knownLabelValues = GetKnownLabelValues(labelNode.ImageLabelMetadata);
-                                        var labelMasks = SplitLabelPlane(regionData.Data, planeW, planeH, bytesPerPixel, knownLabelValues);
-                                        if (labelMasks.Count == 0)
-                                            continue;
-
-                                        var zct = new AForge.ZCT(z, viewerC, t);
-                                        foreach (var kv in labelMasks)
-                                        {
-                                            int labelId = kv.Key;
-                                            byte[] maskData = kv.Value;
-                                            var color = PickLabelColor(labelNode.ImageLabelMetadata, labelId);
-
-                                            var mask = new ROI.Mask(
-                                            maskData,
-                                            planeW,
-                                            planeH,
-                                            physX,
-                                            physY,
-                                            stageX,
-                                            stageY,
-                                            preserveDimensions: false);
-                                            var roi = new ROI
-                                            {
-                                                type = ROI.Type.Mask,
-                                                roiID = $"zarr-label:{labelName}_{labelId}",
-                                                roiName = labelName,
-                                                Text = labelId.ToString(),
-                                                coord = zct,
-                                                shapeIndex = shapeIdx++,
-                                                strokeColor = color,
-                                                fillColor = color,
-                                                strokeWidth = 1,
-                                                roiMask = mask,
-                                            };
-                                            roi.UpdateBoundingBox();
-                                            overlays.Add(roi);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            Console.WriteLine($"Zarr label '{labelName}' plane t={image.Coordinate.T} c={image.Coordinate.C} z={image.Coordinate.Z} failed: {ex.Message}");
-                        }
+                        catalogue = await imageNode.OpenLabelsAsync(ct).ConfigureAwait(false);
                     }
-                    catch (Exception ex)
+                    catch (Exception ex) when (isLocal && !ct.IsCancellationRequested)
                     {
-                        Console.WriteLine($"Load Zarr labels failed for '{labelName}': {ex.Message}");
+                        catalogueError = ex;
                     }
                 }
             }
-            catch (Exception ex)
+
+            if (catalogue is { LabelNames.Count: > 0 })
             {
-                Console.WriteLine($"Load Zarr labels failed: {ex.Message}");
+                foreach (var labelName in catalogue.LabelNames)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var label = await reader.RootGroup.OpenGroupAsync($"{catalogue.Path}/{labelName}", ct).ConfigureAwait(false);
+                        await AppendLabelOverlaysAsync(input, overlays, label, localStore, labelName, ct).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                    {
+                        throw new IOException($"Could not read Zarr label '{labelName}'.", ex);
+                    }
+                }
+                return;
             }
 
-            return overlays;
+            // Older local exports may have valid label arrays without a catalogue.
+            string labelsPath = Path.Combine(localPath, "labels");
+            bool readLegacyLabel = false;
+            if (isLocal && Directory.Exists(labelsPath))
+            {
+                foreach (string directory in Directory.EnumerateDirectories(labelsPath))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (!File.Exists(Path.Combine(directory, "zarr.json")) && !File.Exists(Path.Combine(directory, ".zgroup")))
+                        continue;
+
+                    string labelName = Path.GetFileName(directory);
+                    try
+                    {
+                        using var store = new ZarrNET.Core.Zarr.Store.LocalFileSystemStore(directory);
+                        var group = await ZarrNET.Core.Zarr.ZarrGroup.OpenRootAsync(store, ct).ConfigureAwait(false);
+                        if (OmeAttributesParser.DetectNodeType(group.Metadata.RawAttributes) is not
+                            (OmeAttributesParser.OmeNodeType.MultiscaleImage or OmeAttributesParser.OmeNodeType.LabelImage))
+                            continue;
+                        await AppendLabelOverlaysAsync(input, overlays, group, store, labelName, ct).ConfigureAwait(false);
+                        readLegacyLabel = true;
+                    }
+                    catch (Exception ex) when (!ct.IsCancellationRequested)
+                    {
+                        throw new IOException($"Could not read Zarr label '{labelName}'.", ex);
+                    }
+                }
+            }
+            if (catalogueError != null && !readLegacyLabel)
+                throw new IOException("Could not read the Zarr label catalogue.", catalogueError);
         }
 
+        private static async System.Threading.Tasks.Task AppendLabelOverlaysAsync(LabelOverlaySource input, List<ROI> overlays,
+            ZarrNET.Core.Zarr.ZarrGroup group, ZarrNET.Core.Zarr.Store.LocalFileSystemStore? localStore, string labelName,
+            CancellationToken ct)
+        {
+            if (group.Metadata.RawAttributes is not { } attributes)
+                throw new InvalidDataException("A Zarr label image has no attributes.");
+            var palette = ReadLabelColors(attributes);
+            var multiscale = OmeAttributesParser.ParseMultiscales(attributes).FirstOrDefault();
+            var dataset = multiscale?.Datasets.FirstOrDefault();
+            if (dataset == null)
+                return;
+            var array = await group.OpenArrayAsync(dataset.Path, ct).ConfigureAwait(false);
+            var metadata = array.Metadata;
+            if (metadata.Shape.Any(length => length <= 0))
+                return;
+            var coordinates = multiscale!.GetIntrinsicAxes();
+            if (coordinates.Length == 0)
+                coordinates = new[] { "t", "c", "z", "y", "x" }.TakeLast(metadata.Rank)
+                    .Select(name => new AxisMetadata { Name = name }).ToArray();
+            var axes = LabelAxes.ForArray(coordinates, metadata.Shape);
+            if (axes.X < 0 || axes.Y < 0)
+                return;
+            if (metadata.DataType.TypeString is not ("int8" or "uint8" or "int16" or "uint16" or "int32" or "uint32" or "int64" or "uint64"))
+                throw new InvalidDataException("Zarr labels require an integer array.");
+            string arrayPath = string.IsNullOrEmpty(group.GroupPath) ? dataset.Path : $"{group.GroupPath}/{dataset.Path}";
+            Int128 fill = await ReadLabelFillAsync(array, arrayPath, localStore, ct).ConfigureAwait(false);
+            bool showZero = palette.TryGetValue(0, out var zeroColor) && zeroColor.A != 0;
+            bool showFill = fill == 0 ? showZero : !palette.TryGetValue(fill, out var fillColor) || fillColor.A != 0;
+            var regions = await GetLabelReadRegionsAsync(array, arrayPath, localStore, showFill, ct).ConfigureAwait(false);
+            var blocks = await ReadLabelMaskBlocksAsync(array, regions, axes, showZero, showFill ? null : fill, fill, ct).ConfigureAwait(false);
+            var (physX, stageX) = ReadLabelSpatialAxis(coordinates, dataset, multiscale, "x") ?? (input.PhysicalX, input.OriginX);
+            var (physY, stageY) = ReadLabelSpatialAxis(coordinates, dataset, multiscale, "y") ?? (input.PhysicalY, input.OriginY);
+            var grid = new ImportedLabelGrid(multiscale, coordinates, new LabelSpatialGrid(
+                checked((int)metadata.Shape[axes.X]), checked((int)metadata.Shape[axes.Y]), physX, physY, stageX, stageY));
+
+            bool useLastChannel = axes.Size(metadata.Shape, axes.Z) == 1 && axes.Size(metadata.Shape, axes.C) == 1 &&
+                axes.Size(metadata.Shape, axes.T) == 1 && input.Channels > 1;
+            int shapeIndex = 0;
+            foreach (var (key, block) in blocks.OrderBy(entry => entry.Key))
+            {
+                ct.ThrowIfCancellationRequested();
+                string id = key.Label.ToString(CultureInfo.InvariantCulture);
+                var color = palette.TryGetValue(key.Label, out var declared) ? declared : GetFallbackLabelColor(key.Label);
+                var roi = new ROI
+                {
+                    type = ROI.Type.Mask,
+                    roiID = $"zarr-label:{labelName}_{id}",
+                    roiName = labelName,
+                    Text = id,
+                    coord = new AForge.ZCT(key.Z, useLastChannel ? input.Channels - 1 : key.C, key.T),
+                    shapeIndex = shapeIndex++,
+                    strokeColor = color,
+                    fillColor = color,
+                    strokeWidth = 1,
+                    roiMask = block.ToMask(physX, physY, stageX, stageY)
+                };
+                roi.UpdateBoundingBox();
+                s_importedLabelGrids.Add(roi, grid);
+                overlays.Add(roi);
+            }
+        }
+        private readonly record struct LabelSpatialGrid(int Width, int Height, double PixelX, double PixelY,
+            double OriginX, double OriginY);
+
+        private sealed record ImportedLabelGrid(MultiscaleMetadata Multiscale, AxisMetadata[] Coordinates, LabelSpatialGrid Base)
+        {
+            public LabelSpatialGrid AtLevel(LabelSpatialGrid image, int level)
+            {
+                if (level == 0)
+                    return Base;
+
+                var dataset = Multiscale.Datasets.ElementAtOrDefault(level);
+                var x = dataset == null ? null : ReadLabelSpatialAxis(Coordinates, dataset, Multiscale, "x");
+                var y = dataset == null ? null : ReadLabelSpatialAxis(Coordinates, dataset, Multiscale, "y");
+                double pixelX = x?.Scale ?? image.PixelX;
+                double pixelY = y?.Scale ?? image.PixelY;
+                return new LabelSpatialGrid(
+                    Math.Max(1, (int)Math.Round(Base.Width * Base.PixelX / pixelX)),
+                    Math.Max(1, (int)Math.Round(Base.Height * Base.PixelY / pixelY)),
+                    pixelX, pixelY, x?.Origin ?? Base.OriginX, y?.Origin ?? Base.OriginY);
+            }
+        }
+
+
+        private const int LabelReadTileSize = 512;
+        private const int LabelMaskBlockSize = 1024;
+
+        private readonly record struct LabelAxes(int X, int Y, int Z, int C, int T)
+        {
+            public static LabelAxes ForArray(AxisMetadata[] axes, long[] shape)
+            {
+                // Older local label stores can have a leading singleton t omitted from the axes.
+                int offset = shape.Length == axes.Length + 1 && shape[0] == 1 ? 1 : 0;
+                if (shape.Length != axes.Length + offset)
+                    throw new InvalidDataException("Label axes do not match the array rank.");
+
+                int Find(string name)
+                {
+                    int index = Array.FindIndex(axes, axis => axis.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+                    return index < 0 ? -1 : index + offset;
+                }
+                return new LabelAxes(Find("x"), Find("y"), Find("z"), Find("c"), Find("t"));
+            }
+
+            public long Size(long[] shape, int axis) => axis < 0 ? 1 : shape[axis];
+
+            public bool IsImageAxis(int axis) => axis == X || axis == Y || axis == Z || axis == C || axis == T;
+        }
+
+        private sealed class LabelMaskBlock
+        {
+            private readonly List<(int X, int Y, int Length)> runs = new();
+            private int left = int.MaxValue, top = int.MaxValue, right, bottom;
+
+            public void Add(int x, int y, int length)
+            {
+                runs.Add((x, y, length));
+                left = Math.Min(left, x);
+                top = Math.Min(top, y);
+                right = Math.Max(right, x + length);
+                bottom = Math.Max(bottom, y + 1);
+            }
+
+            public ROI.Mask ToMask(double physX, double physY, double stageX, double stageY)
+            {
+                int width = right - left, height = bottom - top;
+                var pixels = new byte[width * height];
+                foreach (var (x, y, length) in runs)
+                    pixels.AsSpan((y - top) * width + x - left, length).Fill(255);
+                return new ROI.Mask(pixels, width, height, physX, physY,
+                    stageX + left * physX, stageY + top * physY, preserveDimensions: true);
+            }
+        }
+
+        private readonly record struct LabelReadRegion(ZarrNET.Core.OmeZarr.Coordinates.PixelRegion Pixels, bool ImplicitFill = false);
+
+        private static async System.Threading.Tasks.Task<IEnumerable<LabelReadRegion>> GetLabelReadRegionsAsync(
+            ZarrNET.Core.Zarr.ZarrArray array, string arrayPath, ZarrNET.Core.Zarr.Store.LocalFileSystemStore? localStore,
+            bool showFill, CancellationToken ct)
+        {
+            var metadata = array.Metadata;
+            if (localStore == null)
+                return new[] { new LabelReadRegion(new(new long[metadata.Rank], metadata.Shape)) };
+
+            // Local labels with invisible background only need stored chunks. A visible fill
+            // also has pixels in missing chunks, where reading a file would add no information.
+            string prefix = arrayPath + (metadata.ZarrVersion == 3 ? "/c" : "");
+            var keys = await localStore.ListAsync(prefix, ct).ConfigureAwait(false);
+            var stored = new Dictionary<string, LabelReadRegion>(StringComparer.Ordinal);
+            foreach (string key in keys)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!key.StartsWith(prefix + "/", StringComparison.Ordinal))
+                    continue;
+                string[] parts = key[(prefix.Length + 1)..].Split(metadata.ChunkKeySeparator, StringSplitOptions.None);
+                if (parts.Length != metadata.Rank)
+                    continue;
+
+                var coordinate = new long[metadata.Rank];
+                int axis = 0;
+                for (; axis < metadata.Rank; axis++)
+                    if (!long.TryParse(parts[axis], NumberStyles.None, CultureInfo.InvariantCulture, out coordinate[axis]) ||
+                        coordinate[axis] > (metadata.Shape[axis] - 1) / metadata.ChunkShape[axis])
+                        break;
+                if (axis == metadata.Rank)
+                    stored.TryAdd(string.Join("/", coordinate), MakeRegion(coordinate, false));
+            }
+            return showFill ? AllRegions() : stored.Values;
+
+            LabelReadRegion MakeRegion(long[] coordinate, bool implicitFill)
+            {
+                long[] start = coordinate.Select((value, axis) => value * metadata.ChunkShape[axis]).ToArray();
+                var end = start.Select((origin, axis) => origin + Math.Min(metadata.ChunkShape[axis], metadata.Shape[axis] - origin)).ToArray();
+                return new LabelReadRegion(new(start, end), implicitFill);
+            }
+
+            IEnumerable<LabelReadRegion> AllRegions()
+            {
+                var coordinate = new long[metadata.Rank];
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    yield return stored.TryGetValue(string.Join("/", coordinate), out var region)
+                        ? region : MakeRegion(coordinate, true);
+                    int axis = coordinate.Length - 1;
+                    while (axis >= 0 && coordinate[axis] >= (metadata.Shape[axis] - 1) / metadata.ChunkShape[axis])
+                        coordinate[axis--] = 0;
+                    if (axis < 0)
+                        yield break;
+                    coordinate[axis]++;
+                }
+            }
+        }
+        private static async System.Threading.Tasks.Task<Dictionary<(int T, int Z, int C, Int128 Label, int BlockY, int BlockX), LabelMaskBlock>>
+            ReadLabelMaskBlocksAsync(ZarrNET.Core.Zarr.ZarrArray array,
+                IEnumerable<LabelReadRegion> regions, LabelAxes axes, bool showZero, Int128? hiddenFill, Int128 fill,
+                CancellationToken ct)
+        {
+            var blocks = new Dictionary<(int T, int Z, int C, Int128 Label, int BlockY, int BlockX), LabelMaskBlock>();
+            var metadata = array.Metadata;
+            int rank = metadata.Rank;
+            int bytesPerPixel = metadata.DataType.ElementSize;
+            bool signed = metadata.DataType.IsSigned;
+            var chunkStrides = new int[rank];
+            int stride = 1;
+            if (metadata.Sharding == null)
+            {
+                for (int axis = rank - 1; axis >= 0; axis--)
+                {
+                    chunkStrides[axis] = stride;
+                    stride = checked(stride * metadata.ChunkShape[axis]);
+                }
+            }
+            var regionEnd = new long[rank];
+            var tileStrides = new int[rank];
+            var start = new long[rank];
+            var end = new long[rank];
+
+            foreach (var read in regions)
+            {
+                ct.ThrowIfCancellationRequested();
+                var region = read.Pixels;
+                // A fixed index zero on any unknown axis matches ordinary 2D tile reads.
+                if (Enumerable.Range(0, rank).Any(axis => !axes.IsImageAxis(axis) && region.Start[axis] != 0))
+                    continue;
+
+                if (read.ImplicitFill)
+                {
+                    for (int axis = 0; axis < rank; axis++)
+                        regionEnd[axis] = axes.IsImageAxis(axis) ? region.End[axis] : 1;
+                    AddLabelRead(null, region.Start, regionEnd, chunkStrides, axes, bytesPerPixel, signed, showZero, hiddenFill, fill, blocks, ct);
+                    continue;
+                }
+                if (metadata.Sharding == null)
+                {
+                    for (int axis = 0; axis < rank; axis++)
+                        regionEnd[axis] = axes.IsImageAxis(axis) ? region.End[axis] : 1;
+                    await foreach (var chunk in array.EnumerateChunksAsync(region.Start, regionEnd, ct).ConfigureAwait(false))
+                    {
+                        var data = await array.ReadChunkDecodedAsync(chunk, ct).ConfigureAwait(false);
+                        for (int axis = 0; axis < rank; axis++)
+                        {
+                            start[axis] = chunk.Origin[axis];
+                            end[axis] = axes.IsImageAxis(axis) ? chunk.Origin[axis] + chunk.Shape[axis] : 1;
+                        }
+                        AddLabelRead(data, start, end, chunkStrides, axes, bytesPerPixel, signed, showZero, hiddenFill, fill, blocks, ct);
+                    }
+                    continue;
+                }
+
+                // Keep sharded reads bounded even if a single stored shard covers a large area.
+                Array.Clear(start);
+                Array.Fill(end, 1L);
+                await ReadShardedRegionAsync(region);
+            }
+            return blocks;
+
+            long First(long[] regionStart, int axis) => axis < 0 ? 0 : regionStart[axis];
+
+            void SetPlane(int axis, long index)
+            {
+                if (axis < 0)
+                    return;
+                start[axis] = index;
+                end[axis] = index + 1;
+            }
+
+            async System.Threading.Tasks.Task ReadShardedRegionAsync(ZarrNET.Core.OmeZarr.Coordinates.PixelRegion region)
+            {
+                for (long t = First(region.Start, axes.T); t < axes.Size(region.End, axes.T); t++)
+                {
+                    SetPlane(axes.T, t);
+                    for (long z = First(region.Start, axes.Z); z < axes.Size(region.End, axes.Z); z++)
+                    {
+                        SetPlane(axes.Z, z);
+                        for (long c = First(region.Start, axes.C); c < axes.Size(region.End, axes.C); c++)
+                        {
+                            SetPlane(axes.C, c);
+                            for (long y = region.Start[axes.Y]; y < region.End[axes.Y]; y += LabelReadTileSize)
+                            {
+                                start[axes.Y] = y;
+                                end[axes.Y] = Math.Min(y + LabelReadTileSize, region.End[axes.Y]);
+                                for (long x = region.Start[axes.X]; x < region.End[axes.X]; x += LabelReadTileSize)
+                                {
+                                    start[axes.X] = x;
+                                    end[axes.X] = Math.Min(x + LabelReadTileSize, region.End[axes.X]);
+                                    int width = (int)(end[axes.X] - x);
+                                    int height = (int)(end[axes.Y] - y);
+                                    tileStrides[axes.X] = axes.X > axes.Y ? 1 : height;
+                                    tileStrides[axes.Y] = axes.X > axes.Y ? width : 1;
+                                    var data = await array.ReadRegionAsync(start, end, maxParallelChunks: 1, ct: ct).ConfigureAwait(false);
+                                    AddLabelRead(data, start, end, tileStrides, axes, bytesPerPixel, signed, showZero, hiddenFill, fill, blocks, ct);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private static void AddLabelRead(byte[]? data, long[] start, long[] end, int[] strides, LabelAxes axes, int bytesPerPixel,
+            bool signed, bool showZero, Int128? hiddenFill, Int128 fill,
+            Dictionary<(int T, int Z, int C, Int128 Label, int BlockY, int BlockX), LabelMaskBlock> blocks, CancellationToken ct)
+        {
+            if (data != null && !showZero && data.AsSpan().IndexOfAnyExcept((byte)0) < 0)
+                return;
+
+            int x = checked((int)start[axes.X]), y = checked((int)start[axes.Y]);
+            int width = (int)(end[axes.X] - x), height = (int)(end[axes.Y] - y);
+            if (width <= 0 || height <= 0)
+                return;
+            int firstT = First(axes.T), firstZ = First(axes.Z), firstC = First(axes.C);
+            for (int t = firstT; t < Last(axes.T); t++)
+                for (int z = firstZ; z < Last(axes.Z); z++)
+                    for (int c = firstC; c < Last(axes.C); c++)
+                    {
+                        int offset = data == null ? 0 : Offset(axes.T, t - firstT) + Offset(axes.Z, z - firstZ) + Offset(axes.C, c - firstC);
+                        AddLabelPlane(t, z, c, offset);
+                    }
+
+            int First(int axis) => axis < 0 ? 0 : checked((int)start[axis]);
+            int Last(int axis) => axis < 0 ? 1 : checked((int)end[axis]);
+            int Offset(int axis, int relative) => axis < 0 ? 0 : relative * strides[axis];
+
+            void AddLabelPlane(int t, int z, int c, int offset)
+            {
+                for (int row = 0; row < height; row++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (data == null)
+                    {
+                        AddRun(t, z, c, y + row, 0, width, fill);
+                        continue;
+                    }
+                    int rowOffset = offset + row * strides[axes.Y];
+                    int runStart = 0;
+                    Int128 previous = ReadLabelId(data, rowOffset, bytesPerPixel, signed);
+                    for (int column = 1; column < width; column++)
+                    {
+                        var label = ReadLabelId(data, rowOffset + column * strides[axes.X], bytesPerPixel, signed);
+                        if (label == previous)
+                            continue;
+                        AddRun(t, z, c, y + row, runStart, column, previous);
+                        previous = label;
+                        runStart = column;
+                    }
+                    AddRun(t, z, c, y + row, runStart, width, previous);
+                }
+            }
+
+            void AddRun(int t, int z, int c, int imageY, int startX, int endX, Int128 label)
+            {
+                if ((label == 0 && !showZero) || label == hiddenFill)
+                    return;
+                int runX = x + startX, runEnd = x + endX;
+                while (runX < runEnd)
+                {
+                    int length = Math.Min(runEnd - runX, LabelMaskBlockSize - runX % LabelMaskBlockSize);
+                    var key = (t, z, c, label, imageY / LabelMaskBlockSize, runX / LabelMaskBlockSize);
+                    if (!blocks.TryGetValue(key, out var block))
+                        blocks.Add(key, block = new LabelMaskBlock());
+                    block.Add(runX, imageY, length);
+                    runX += length;
+                }
+            }
+        }
         private static async System.Threading.Tasks.Task WriteJsonAsync(
             ZarrNET.Core.Zarr.Store.IZarrStore store,
             string key,
@@ -1928,16 +2478,6 @@ namespace BioLib
             await store.WriteAsync(key, json, ct).ConfigureAwait(false);
         }
 
-        private static int ParseLabelId(string? text, int fallback)
-        {
-            if (!string.IsNullOrWhiteSpace(text) &&
-                int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
-            {
-                return parsed;
-            }
-
-            return fallback;
-        }
 
         private static bool IsSupportedLabelRoi(ROI roi)
         {
@@ -1956,7 +2496,7 @@ namespace BioLib
         }
 
         private readonly record struct LabelRasterScale(
-            double X, double Y, double StageX, double StageY, double PhysicalX, double PhysicalY);
+            double X, double Y, double OffsetX, double OffsetY, double StageX, double StageY, double PhysicalX, double PhysicalY);
 
         private readonly record struct LabelBounds(int Left, int Top, int Right, int Bottom)
         {
@@ -1967,40 +2507,45 @@ namespace BioLib
                 Math.Min(Right, other.Right), Math.Min(Bottom, other.Bottom));
         }
 
-        private readonly record struct LabelTile(short[] Pixels, LabelBounds Bounds)
+        private readonly record struct LabelTile(ulong[] Pixels, LabelBounds Bounds)
         {
             private int Width => Bounds.Right - Bounds.Left + 1;
             public int Length => Width * (Bounds.Bottom - Bounds.Top + 1);
 
-            public void Fill(int y, int left, int right, short label)
+            public void Fill(int y, int left, int right, ulong label)
             {
                 Pixels.AsSpan((y - Bounds.Top) * Width + left - Bounds.Left, right - left + 1).Fill(label);
             }
 
-            public void Plot(int x, int y, short label)
+            public void Plot(int x, int y, ulong label)
             {
                 Pixels[(y - Bounds.Top) * Width + x - Bounds.Left] = label;
             }
         }
 
         private sealed record LabelShape(
-            ROI.Type Type, short Value, LabelBounds Bounds, PointD[] Points,
+            ROI.Type Type, ulong Value, LabelBounds Bounds, PointD[] Points,
             int Radius = 0, bool Filled = false, MaskProjection? Mask = null);
 
         private sealed record MaskProjection(ROI.Mask Mask, double PixelSizeX, double PixelSizeY, LabelRasterScale Scale)
         {
             public int X(int x) => (int)Math.Round(((Mask.X + x) * PixelSizeX - Scale.StageX) / Scale.PhysicalX);
             public int Y(int y) => (int)Math.Round(((Mask.Y + y) * PixelSizeY - Scale.StageY) / Scale.PhysicalY);
+
+            // A coarse mask pixel can cover a span of output pixels on either axis.
+            public int Right(int x) => PixelSizeX > Scale.PhysicalX ? Math.Max(X(x), X(x + 1) - 1) : X(x);
+            public int Bottom(int y) => PixelSizeY > Scale.PhysicalY ? Math.Max(Y(y), Y(y + 1) - 1) : Y(y);
         }
 
         private static async System.Threading.Tasks.Task WriteLabelTilesAsync(
-            ZarrNET.Core.Zarr.ZarrArray array, ILookup<(int T, int C, int Z), (ROI Roi, int LabelId)> planes,
-            int width, int height, int chunkWidth, int chunkHeight, LabelRasterScale scale, CancellationToken ct)
+            ZarrNET.Core.Zarr.ZarrArray array, ILookup<(int T, int C, int Z), LabelAnnotation> planes,
+            int width, int height, int chunkWidth, int chunkHeight, LabelRasterScale scale, LabelEncoding encoding, CancellationToken ct)
         {
             var imageBounds = new LabelBounds(0, 0, width - 1, height - 1);
             // Reuse a single pair of tile buffers, regardless of the image dimensions or number of planes.
-            var pixels = new short[chunkWidth * chunkHeight];
-            var bytes = new byte[pixels.Length * sizeof(short)];
+            var pixels = new ulong[chunkWidth * chunkHeight];
+            var bytes = new byte[pixels.Length * encoding.Size];
+            ulong fill = unchecked((ulong)encoding.Fill);
             foreach (var plane in planes)
             {
                 var shapes = new List<LabelShape>();
@@ -2034,19 +2579,19 @@ namespace BioLib
                             int left = tileX * chunkWidth;
                             int right = left + Math.Min(chunkWidth, width - left) - 1;
                             var tile = new LabelTile(pixels, new LabelBounds(left, top, right, bottom));
-                            Array.Clear(pixels, 0, tile.Length);
+                            pixels.AsSpan(0, tile.Length).Fill(fill);
                             foreach (var shape in row)
                             {
                                 if (shape.Bounds.Left <= right && shape.Bounds.Right >= left)
                                     RasterizeLabelTile(tile, shape, ct);
                             }
 
-                            // Missing chunks have the zero fill value. Sparse annotations need no background tile files.
-                            if (!ContainsLabel(pixels, tile.Length))
+                            // Uniform background tiles are represented by the array fill value.
+                            if (!pixels.AsSpan(0, tile.Length).ContainsAnyExcept(fill))
                                 continue;
 
-                            int byteCount = tile.Length * sizeof(short);
-                            Buffer.BlockCopy(pixels, 0, bytes, 0, byteCount);
+                            int byteCount = tile.Length * encoding.Size;
+                            PackLabelTile(pixels.AsSpan(0, tile.Length), bytes.AsSpan(0, byteCount), encoding.Size);
                             var (t, c, z) = plane.Key;
                             await array.WriteRegionAsync(
                                 new long[] { t, c, z, top, left },
@@ -2059,12 +2604,30 @@ namespace BioLib
             }
         }
 
-        private static bool ContainsLabel(short[] pixels, int count) =>
-            pixels.AsSpan(0, count).ContainsAnyExcept((short)0);
-
-        private static LabelShape? PrepareLabelShape(ROI roi, int labelId, LabelRasterScale scale, LabelBounds imageBounds)
+        private static void PackLabelTile(ReadOnlySpan<ulong> pixels, Span<byte> bytes, int size)
         {
-            short label = (short)Math.Clamp(labelId, 1, short.MaxValue);
+            for (int i = 0; i < pixels.Length; i++)
+            {
+                var destination = bytes.Slice(i * size, size);
+                switch (size)
+                {
+                    case 2:
+                        BinaryPrimitives.WriteUInt16LittleEndian(destination, unchecked((ushort)pixels[i]));
+                        break;
+                    case 4:
+                        BinaryPrimitives.WriteUInt32LittleEndian(destination, unchecked((uint)pixels[i]));
+                        break;
+                    default:
+                        BinaryPrimitives.WriteUInt64LittleEndian(destination, pixels[i]);
+                        break;
+                }
+            }
+        }
+
+
+        private static LabelShape? PrepareLabelShape(ROI roi, Int128 labelId, LabelRasterScale scale, LabelBounds imageBounds)
+        {
+            ulong label = unchecked((ulong)labelId);
             if (roi.type == ROI.Type.Mask)
             {
                 var mask = roi.roiMask;
@@ -2074,7 +2637,7 @@ namespace BioLib
                     mask.PhysicalSizeX > 0 ? mask.PhysicalSizeX : scale.PhysicalX,
                     mask.PhysicalSizeY > 0 ? mask.PhysicalSizeY : scale.PhysicalY, scale);
                 var bounds = imageBounds.Intersect(new LabelBounds(
-                    projection.X(0), projection.Y(0), projection.X(mask.Width - 1), projection.Y(mask.Height - 1)));
+                    projection.X(0), projection.Y(0), projection.Right(mask.Width - 1), projection.Bottom(mask.Height - 1)));
                 return bounds.IsEmpty ? null : new LabelShape(roi.type, label, bounds, Array.Empty<PointD>(), Mask: projection);
             }
 
@@ -2095,7 +2658,7 @@ namespace BioLib
                     return null;
             }
 
-            points = points.Select(point => new PointD(point.X * scale.X, point.Y * scale.Y)).ToArray();
+            points = points.Select(point => new PointD(point.X * scale.X + scale.OffsetX, point.Y * scale.Y + scale.OffsetY)).ToArray();
             if (points.Any(point => !double.IsFinite(point.X) || !double.IsFinite(point.Y)))
                 return null;
 
@@ -2151,7 +2714,7 @@ namespace BioLib
             }
         }
 
-        private static void FillEllipse(LabelTile tile, LabelBounds bounds, PointD start, PointD end, short label)
+        private static void FillEllipse(LabelTile tile, LabelBounds bounds, PointD start, PointD end, ulong label)
         {
             double left = Math.Min(start.X, end.X);
             double top = Math.Min(start.Y, end.Y);
@@ -2201,7 +2764,7 @@ namespace BioLib
             return inside;
         }
 
-        private static void DrawLabelLine(LabelTile tile, PointD start, PointD end, short label, int radius)
+        private static void DrawLabelLine(LabelTile tile, PointD start, PointD end, ulong label, int radius)
         {
             long x0 = (int)Math.Round(start.X);
             long y0 = (int)Math.Round(start.Y);
@@ -2229,7 +2792,7 @@ namespace BioLib
             }
         }
 
-        private static void PlotThickPoint(LabelTile tile, long x, long y, short label, int radius)
+        private static void PlotThickPoint(LabelTile tile, long x, long y, ulong label, int radius)
         {
             long left = Math.Max(tile.Bounds.Left, x - radius);
             long right = Math.Min(tile.Bounds.Right, x + radius);
@@ -2241,22 +2804,26 @@ namespace BioLib
                 tile.Fill((int)yy, (int)left, (int)right, label);
         }
 
-        private static void RasterizeMask(LabelTile tile, LabelBounds bounds, MaskProjection projection, short label, CancellationToken ct)
+        private static void RasterizeMask(LabelTile tile, LabelBounds bounds, MaskProjection projection, ulong label, CancellationToken ct)
         {
             var mask = projection.Mask;
-            int firstX = FindMaskStart(mask.Width, index => projection.X(index) >= bounds.Left);
+            int firstX = FindMaskStart(mask.Width, index => projection.Right(index) >= bounds.Left);
             int lastX = FindMaskStart(mask.Width, index => projection.X(index) > bounds.Right);
-            int firstY = FindMaskStart(mask.Height, index => projection.Y(index) >= bounds.Top);
+            int firstY = FindMaskStart(mask.Height, index => projection.Bottom(index) >= bounds.Top);
             int lastY = FindMaskStart(mask.Height, index => projection.Y(index) > bounds.Bottom);
             for (int y = firstY; y < lastY; y++)
             {
                 ct.ThrowIfCancellationRequested();
-                int targetY = projection.Y(y);
+                int top = Math.Max(projection.Y(y), bounds.Top);
+                int bottom = Math.Min(projection.Bottom(y), bounds.Bottom);
                 for (int x = firstX; x < lastX; x++)
                 {
                     if (mask.GetValue(x, y) <= 0)
                         continue;
-                    tile.Plot(projection.X(x), targetY, label);
+                    int left = Math.Max(projection.X(x), bounds.Left);
+                    int right = Math.Min(projection.Right(x), bounds.Right);
+                    for (int row = top; row <= bottom; row++)
+                        tile.Fill(row, left, right, label);
                 }
             }
         }
@@ -2274,143 +2841,18 @@ namespace BioLib
             }
             return start;
         }
-        private static int GetAxisLength(AxisMetadata[] axes, long[] shape, string axisName)
+        private static Int128 ReadLabelId(byte[] raw, int pixelIndex, int bytesPerPixel, bool signed)
         {
-            for (int i = 0; i < axes.Length && i < shape.Length; i++)
-            {
-                if (string.Equals(axes[i].Name, axisName, StringComparison.OrdinalIgnoreCase))
-                    return (int)shape[i];
-            }
-            return 0;
-        }
-
-        private static void GetRegionDimensions(RegionResult region, int fallbackWidth, int fallbackHeight, out int width, out int height)
-        {
-            width = Math.Max(1, fallbackWidth);
-            height = Math.Max(1, fallbackHeight);
-
-            if (region?.Shape == null || region.Shape.Length == 0)
-                return;
-
-            if (region.Axes != null && region.Axes.Length == region.Shape.Length)
-            {
-                for (int i = 0; i < region.Axes.Length; i++)
-                {
-                    string axisName = region.Axes[i].Name?.ToLowerInvariant() ?? string.Empty;
-                    if (axisName == "x")
-                        width = (int)Math.Max(1, region.Shape[i]);
-                    else if (axisName == "y")
-                        height = (int)Math.Max(1, region.Shape[i]);
-                }
-                return;
-            }
-
-            if (region.Shape.Length >= 2)
-            {
-                width = (int)Math.Max(1, region.Shape[^1]);
-                height = (int)Math.Max(1, region.Shape[^2]);
-            }
-        }
-
-        private static HashSet<int>? GetKnownLabelValues(ImageLabelMetadata metadata)
-        {
-            if (metadata?.Colors == null)
-                return null;
-
-            HashSet<int> values = new();
-            foreach (var entry in metadata.Colors)
-            {
-                if (entry.LabelValue > 0)
-                    values.Add(entry.LabelValue);
-            }
-
-            return values.Count > 0 ? values : null;
-        }
-
-        private static Dictionary<int, byte[]> SplitLabelPlane(byte[] raw, int w, int h, int bytesPerPixel, ISet<int>? knownLabelValues = null)
-        {
-            int total = w * h;
-            var result = new Dictionary<int, byte[]>();
-
-            for (int i = 0; i < total; i++)
-            {
-                int labelId = ReadLabelId(raw, i, bytesPerPixel);
-                if (labelId == 0)
-                    continue;
-                if (knownLabelValues != null && !knownLabelValues.Contains(labelId))
-                    continue;
-
-                if (!result.TryGetValue(labelId, out byte[]? mask))
-                {
-                    mask = new byte[total];
-                    result[labelId] = mask;
-                }
-
-                mask[i] = 255;
-            }
-
-            return result;
-        }
-
-        private static int ReadLabelId(byte[] raw, int pixelIndex, int bytesPerPixel)
-        {
-            int byteOffset = pixelIndex * bytesPerPixel;
-            if (byteOffset < 0 || byteOffset >= raw.Length)
-                return 0;
-
+            int offset = checked(pixelIndex * bytesPerPixel);
             return bytesPerPixel switch
             {
-                1 => raw[byteOffset],
-                2 => BitConverter.ToUInt16(raw, byteOffset),
-                4 => BitConverter.ToInt32(raw, byteOffset),
-                _ => raw[byteOffset],
+                1 => signed ? (sbyte)raw[offset] : raw[offset],
+                2 => signed ? BitConverter.ToInt16(raw, offset) : BitConverter.ToUInt16(raw, offset),
+                4 => signed ? BitConverter.ToInt32(raw, offset) : BitConverter.ToUInt32(raw, offset),
+                8 => signed ? BitConverter.ToInt64(raw, offset) : BitConverter.ToUInt64(raw, offset),
+                _ => throw new InvalidDataException("A Zarr label uses an unsupported integer width.")
             };
         }
-
-        private static long[] BuildStart(AxisMetadata[] axes, long[] shape, int t, int c, int z)
-        {
-            long[] start = new long[axes.Length];
-            for (int i = 0; i < axes.Length; i++)
-            {
-                start[i] = axes[i].Name.ToLowerInvariant() switch
-                {
-                    "t" => t,
-                    "c" => c,
-                    "z" => z,
-                    _ => 0,
-                };
-            }
-            return start;
-        }
-
-        private static long[] BuildEnd(AxisMetadata[] axes, long[] shape, int t, int c, int z, int sizeX, int sizeY)
-        {
-            long[] end = new long[axes.Length];
-            for (int i = 0; i < axes.Length; i++)
-            {
-                end[i] = axes[i].Name.ToLowerInvariant() switch
-                {
-                    "t" => t + 1,
-                    "c" => c + 1,
-                    "z" => z + 1,
-                    "x" => sizeX,
-                    "y" => sizeY,
-                    _ => shape[i],
-                };
-            }
-            return end;
-        }
-
-        private static int GetAxisSizeStatic(AxisMetadata[] axes, long[] shape, string name, int fallback = 0)
-        {
-            for (int i = 0; i < axes.Length; i++)
-            {
-                if (axes[i].Name.Equals(name, StringComparison.OrdinalIgnoreCase))
-                    return (int)shape[i];
-            }
-            return fallback;
-        }
-
         private static byte[] ToBinaryMask(byte[] data, string dataType, int pixelCount)
         {
             int bytesPerPixel = dataType switch
@@ -2501,14 +2943,21 @@ namespace BioLib
             {
                 AxisCalibration? time = camera.TiffNominalIntervalSeconds is double seconds
                     ? new AxisCalibration("second", seconds) : null;
-                return exportLevels.Select(level => new ExportLevelCalibration(time,
-                    TiffAxis(tiff.PixelSizeZ, tiff.StageZ, image.SizeZ, 1),
-                    TiffAxis(tiff.PixelSizeY, tiff.StageY, image.SizeY, (double)exportLevels[0].SizeY / level.SizeY),
-                    TiffAxis(tiff.PixelSizeX, tiff.StageX, image.SizeX, (double)exportLevels[0].SizeX / level.SizeX))).ToArray();
+                return exportLevels.Select(level =>
+                {
+                    Resolution? native = level.SourceIndex > 0 && level.SourceIndex < image.PyramidNativeLevelCount
+                        ? image.Resolutions[level.SourceIndex] : null;
+                    return new ExportLevelCalibration(time,
+                        TiffAxis(tiff.PixelSizeZ, tiff.StageZ, image.SizeZ, 1, native?.PhysicalSizeZ),
+                        TiffAxis(tiff.PixelSizeY, tiff.StageY, image.SizeY, (double)exportLevels[0].SizeY / level.SizeY, native?.PhysicalSizeY),
+                        TiffAxis(tiff.PixelSizeX, tiff.StageX, image.SizeX, (double)exportLevels[0].SizeX / level.SizeX, native?.PhysicalSizeX));
+                }).ToArray();
             }
 
             var root = GetStoredZarrLevel(image, 0);
             var baseTime = ImagePlaybackTiming.ReadZarrAxis(root, "t");
+            if (baseTime == null && image.frameInterval is > 0 and < double.PositiveInfinity)
+                baseTime = new AxisCalibration("second", image.frameInterval);
             var baseZ = ReadSpatialAxisInMicrometers(root, "z");
             var baseY = ReadSpatialAxisInMicrometers(root, "y");
             var baseX = ReadSpatialAxisInMicrometers(root, "x");
@@ -2523,10 +2972,12 @@ namespace BioLib
             }).ToArray();
 
             // A measured coordinate on a singleton axis can be located without knowing the spacing.
-            static AxisCalibration TiffAxis(double? pixelSize, double? origin, int extent, double downsample)
+            static AxisCalibration TiffAxis(double? pixelSize, double? origin, int extent, double downsample, double? levelSize)
             {
                 bool metric = pixelSize.HasValue || (extent == 1 && origin.HasValue);
-                return new AxisCalibration(metric ? "micrometer" : null, (pixelSize ?? 1) * downsample, metric ? origin : null);
+                double size = pixelSize.HasValue && levelSize is > 0 and < double.PositiveInfinity
+                    ? levelSize.Value : (pixelSize ?? 1) * downsample;
+                return new AxisCalibration(metric ? "micrometer" : null, size, metric ? origin : null);
             }
 
             static AxisCalibration? ResampledAxis(AxisCalibration? axis, double factor) =>
@@ -2676,10 +3127,11 @@ namespace BioLib
         {
             bool hasCameraLayout = TryGetCameraLayout(image, out JsonElement original, out int samples, out string[] names);
             var tiffTiming = hasCameraLayout ? null : ImagePlaybackTiming.ReadTiffAcquisitionTiming(image, cancellationToken);
+            var recovery = tiffTiming?.Recovery ?? ImagePlaybackTiming.ReadZarrRecovery(original, image.SizeT);
             var sourceField = tiffTiming?.SourceField ?? ImagePlaybackTiming.ReadZarrFieldSource(original, image.levels?.FirstOrDefault());
             if (!hasCameraLayout)
             {
-                if (tiffTiming == null && sourceField == null && !PackedZarrRgb.IsPacked(image))
+                if (tiffTiming == null && sourceField == null && recovery == null && !PackedZarrRgb.IsPacked(image))
                     return new CameraExportMetadata(new Dictionary<string, object>());
 
                 samples = IsInterleavedRgbFormat(DetermineSourcePixelFormat(image)) ? PackedZarrRgb.SamplesPerChannel : 1;
@@ -2693,6 +3145,12 @@ namespace BioLib
                 ["cameraChannelNames"] = names,
                 ["samplesPerChannel"] = samples
             };
+            if (recovery is { } recovered)
+                camera[ImagePlaybackTiming.RecoveryKey] = new
+                {
+                    plannedTimePoints = recovered.Planned,
+                    recoveredTimePoints = recovered.Recovered
+                };
             if (sourceField is { } field)
             {
                 camera[ImagePlaybackTiming.SourceFieldKey] = field.ToZarrMetadata();
@@ -2723,8 +3181,8 @@ namespace BioLib
                         throw new InvalidDataException("The OME-TIFF mosaic is missing its field records.");
                     ZarrMosaicFieldLog.WriteTiffFields(fields, camera, image.SizeX, image.SizeY, image.SizeC,
                         outputDir, cancellationToken);
-                    CopyTiffMosaicPyramidChecksums(tiffTiming.TiffMosaicPyramidChecksums, camera, image, exportLevels);
                 }
+                CopyTiffChecksums(tiffTiming, camera, image, exportLevels, cancellationToken);
                 if (camera.Count == 2)
                     camera.Clear();
             }
@@ -2756,21 +3214,117 @@ namespace BioLib
             return new CameraExportMetadata(camera, tiffTiming?.TiffCalibration, tiffTiming?.NominalIntervalSeconds);
         }
 
-        private static void CopyTiffMosaicPyramidChecksums(string? xmlValue, Dictionary<string, object> camera,
-            BioImage image, List<ExportLevelInfo> exportLevels)
+        private static void CopyTiffChecksums(ImagePlaybackTiming timing, Dictionary<string, object> camera,
+            BioImage image, List<ExportLevelInfo> exportLevels, CancellationToken cancellationToken)
         {
-            // TIFF native levels are read directly only when their original geometry and ordering are retained.
-            if (string.IsNullOrWhiteSpace(xmlValue) || exportLevels.Count <= 1 ||
-                exportLevels.Count != image.PyramidNativeLevelCount ||
-                exportLevels.Where((level, index) => level.SourceIndex != index).Any())
+            if (exportLevels.Count == 0 || exportLevels[0].SourceIndex != 0 ||
+                exportLevels[0].SizeX != image.SizeX || exportLevels[0].SizeY != image.SizeY)
                 return;
 
-            using var document = JsonDocument.Parse(xmlValue);
-            JsonElement metadata = document.RootElement;
-            if (metadata.ValueKind == JsonValueKind.Object &&
-                metadata.TryGetProperty("levels", out var levels) && levels.ValueKind == JsonValueKind.Array &&
-                levels.GetArrayLength() == exportLevels.Count - 1)
-                camera["pyramidChecksums"] = metadata.Clone();
+            bool nativeTiff = UsesOmeTiffRgbSampleOrder(image) && image.imRead?.hasFlattenedResolutions() == false;
+            if (ReadCameraChecksums(timing.TiffPlaneChecksums) is { } planes && HasChecksumTimepoints(planes, image) &&
+                (nativeTiff || (!image.isPyramidal && BufferedTiffMatchesChecksums(image, planes, cancellationToken))))
+                camera["planeChecksums"] = planes;
+
+            // A rebuilt, reordered or shortened pyramid has a different checksum table.
+            if (!nativeTiff || exportLevels.Count <= 1 || exportLevels.Count != image.PyramidNativeLevelCount ||
+                ReadCameraChecksums(timing.TiffPyramidChecksums) is not { } pyramid ||
+                !pyramid.TryGetProperty("levels", out var levels) || levels.ValueKind != JsonValueKind.Array ||
+                levels.GetArrayLength() != exportLevels.Count - 1)
+                return;
+
+            for (int i = 1; i < exportLevels.Count; i++)
+            {
+                var export = exportLevels[i];
+                var checksums = levels[i - 1];
+                var resolution = image.Resolutions[i];
+                if (export.SourceIndex != i || export.SizeX != resolution.SizeX || export.SizeY != resolution.SizeY ||
+                    !HasChecksumTimepoints(checksums, image) ||
+                    !MatchesExtent(checksums, "width", export.SizeX) || !MatchesExtent(checksums, "height", export.SizeY))
+                    return;
+            }
+            camera["pyramidChecksums"] = pyramid;
+
+            static bool MatchesExtent(JsonElement level, string axis, int expected) =>
+                level.TryGetProperty(axis, out var value) && value.ValueKind == JsonValueKind.Number &&
+                value.TryGetInt32(out int extent) && extent == expected;
+        }
+
+        private static JsonElement? ReadCameraChecksums(string? json)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+                return null;
+            try
+            {
+                using var document = JsonDocument.Parse(json);
+                var metadata = document.RootElement;
+                return metadata.ValueKind == JsonValueKind.Object &&
+                    metadata.TryGetProperty("algorithm", out var algorithm) && algorithm.ValueKind == JsonValueKind.String &&
+                    algorithm.GetString() == "sha256-bgr-v1" ? metadata.Clone() : null;
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        private static bool HasChecksumTimepoints(JsonElement metadata, BioImage image) =>
+            metadata.ValueKind == JsonValueKind.Object &&
+            metadata.TryGetProperty("timepoints", out var timepoints) && timepoints.ValueKind == JsonValueKind.Array &&
+            timepoints.GetArrayLength() == image.SizeT &&
+            timepoints.EnumerateArray().All(timepoint =>
+                timepoint.ValueKind == JsonValueKind.Array && timepoint.GetArrayLength() == (long)image.SizeZ * image.SizeC &&
+                timepoint.EnumerateArray().All(plane => plane.ValueKind == JsonValueKind.String &&
+                    plane.GetString() is { Length: 64 } digest && digest.All(Uri.IsHexDigit)));
+
+        private static bool BufferedTiffMatchesChecksums(BioImage image, JsonElement checksums, CancellationToken cancellationToken)
+        {
+            var format = DetermineSourcePixelFormat(image);
+            int bytesPerPixel = format switch
+            {
+                AForge.PixelFormat.Format8bppIndexed => 1,
+                AForge.PixelFormat.Format16bppGrayScale => 2,
+                AForge.PixelFormat.Format24bppRgb => 3,
+                AForge.PixelFormat.Format48bppRgb => 6,
+                _ => 0
+            };
+            if (bytesPerPixel == 0)
+                return false;
+
+            // Flat TIFF exports read editable buffers. Keep the saved checksums only if those pixels still match.
+            int rowBytes = checked(image.SizeX * bytesPerPixel);
+            int stripHeight = Math.Max(1, (1024 * 1024) / rowBytes);
+            var expected = checksums.GetProperty("timepoints");
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            for (int t = 0; t < image.SizeT; t++)
+            for (int z = 0; z < image.SizeZ; z++)
+            for (int c = 0; c < image.SizeC; c++)
+            {
+                var coordinate = new AForge.ZCT(z, c, t);
+                int frame = image.GetFrameIndex(z, c, t);
+                if ((uint)frame >= (uint)image.Buffers.Count || image.Buffers[frame].PixelFormat != format)
+                    return false;
+                for (int y = 0; y < image.SizeY; y += stripHeight)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int rows = Math.Min(stripHeight, image.SizeY - y);
+                    var pixels = image.GetTileBytesRaw(frame, 0, 0, y, image.SizeX, rows, coordinate).GetAwaiter().GetResult();
+                    if (pixels?.Length != checked(rows * rowBytes))
+                        return false;
+                    // Flat 8-bit RGB buffers are already BGR. Convert interleaved 16-bit RGB to the camera hash layout.
+                    if (format == AForge.PixelFormat.Format48bppRgb)
+                        for (int i = 0; i < pixels.Length; i += 6)
+                        {
+                            (pixels[i], pixels[i + 4]) = (pixels[i + 4], pixels[i]);
+                            (pixels[i + 1], pixels[i + 5]) = (pixels[i + 5], pixels[i + 1]);
+                        }
+                    hash.AppendData(pixels);
+                }
+                if (!string.Equals(Convert.ToHexString(hash.GetHashAndReset()), expected[t][z * image.SizeC + c].GetString(),
+                    StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            return true;
         }
 
         private static void CopyTiffPlaneMeasurement(Dictionary<string, object> camera, string key, BioImage image,
@@ -3050,39 +3604,93 @@ namespace BioLib
                    string.Equals(dataType, "float64", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static Color PickLabelColor(ImageLabelMetadata metadata, int labelValue)
+        private static Dictionary<Int128, Color> ReadLabelColors(JsonElement attributes)
         {
-            if (metadata?.Colors != null)
+            var palette = new Dictionary<Int128, Color>();
+            if (attributes.TryGetProperty("ome", out var ome) && ome.ValueKind == JsonValueKind.Object)
+                attributes = ome;
+            if (!attributes.TryGetProperty("image-label", out var label) || label.ValueKind != JsonValueKind.Object ||
+                !label.TryGetProperty("colors", out var colors) || colors.ValueKind != JsonValueKind.Array)
+                return palette;
+
+            foreach (var item in colors.EnumerateArray())
             {
-                foreach (var entry in metadata.Colors)
-                {
-                    if (entry.LabelValue != labelValue)
-                        continue;
-
-                    var rgba = entry.Rgba;
-                    if (rgba != null && rgba.Length >= 4 &&
-                        (rgba[0] != 0 || rgba[1] != 0 || rgba[2] != 0 || rgba[3] != 0))
-                    {
-                        return Color.FromArgb(rgba[3], rgba[0], rgba[1], rgba[2]);
-                    }
-                }
+                if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("label-value", out var value) ||
+                    !TryReadLabelId(value, out var id) || !item.TryGetProperty("rgba", out var rgba) ||
+                    rgba.ValueKind != JsonValueKind.Array || rgba.GetArrayLength() < 4)
+                    continue;
+                if (TryComponent(rgba[0], out byte red) && TryComponent(rgba[1], out byte green) &&
+                    TryComponent(rgba[2], out byte blue) && TryComponent(rgba[3], out byte alpha))
+                    palette.TryAdd(id, new Color { R = red, G = green, B = blue, A = alpha });
             }
+            return palette;
 
-            return GetFallbackLabelColor(labelValue);
+            static bool TryComponent(JsonElement value, out byte component)
+            {
+                component = 0;
+                return value.ValueKind == JsonValueKind.Number && value.TryGetByte(out component);
+            }
         }
 
-        private static (double Scale, double Origin)? ReadLabelSpatialAxis(ResolutionLevelNode level, string name)
+        private static bool TryReadLabelId(JsonElement value, out Int128 id)
         {
-            if (level.Dataset.CoordinateTransformations?.Length is not > 0 &&
-                level.Multiscale.CoordinateTransformations?.Length is not > 0)
+            id = 0;
+            if (value.ValueKind != JsonValueKind.Number)
+                return false;
+            if (value.TryGetInt64(out long signed))
+            {
+                id = signed;
+                return true;
+            }
+            if (value.TryGetUInt64(out ulong unsigned))
+            {
+                id = unsigned;
+                return true;
+            }
+            // JSON permits decimal and exponent spellings of integral values.
+            if (!value.TryGetDecimal(out decimal number) || number != decimal.Truncate(number) ||
+                number < long.MinValue || number > ulong.MaxValue)
+                return false;
+            id = (Int128)number;
+            return true;
+        }
+
+        // Older ZarrNET versions expose the fill only in the array document. New versions
+        // also provide it for shared remote readers through their array metadata.
+        private static readonly System.Reflection.PropertyInfo? s_arrayFillValue =
+            typeof(ZarrNET.ZarrArrayMetadata).GetProperty("FillValue");
+
+        private static async System.Threading.Tasks.Task<Int128> ReadLabelFillAsync(ZarrNET.Core.Zarr.ZarrArray array,
+            string arrayPath, ZarrNET.Core.Zarr.Store.LocalFileSystemStore? localStore, CancellationToken ct)
+        {
+            if (s_arrayFillValue?.GetValue(array.Metadata) is JsonElement fill && TryReadLabelId(fill, out var id))
+                return id;
+            if (localStore == null)
+                return 0;
+            string metadata = array.Metadata.ZarrVersion == 2 ? ".zarray" : "zarr.json";
+            var bytes = await localStore.ReadAsync($"{arrayPath}/{metadata}", ct).ConfigureAwait(false);
+            if (bytes == null)
+                return 0;
+            using var document = JsonDocument.Parse(bytes);
+            return document.RootElement.TryGetProperty("fill_value", out fill) && TryReadLabelId(fill, out id) ? id : 0;
+        }
+
+        private static (double Scale, double Origin)? ReadLabelSpatialAxis(AxisMetadata[] axes, DatasetMetadata dataset,
+            MultiscaleMetadata group, string name)
+        {
+            if (dataset.CoordinateTransformations?.Length is not > 0 && group.CoordinateTransformations?.Length is not > 0)
                 return null;
-
-            return ReadSpatialAxisInMicrometers(level, name) is { } axis ? (axis.Scale, axis.Origin ?? 0) : null;
+            var calibration = ImagePlaybackTiming.ReadZarrAxis(axes, dataset.CoordinateTransformations,
+                group.CoordinateTransformations, name);
+            return InMicrometers(calibration) is { } axis ? (axis.Scale, axis.Origin ?? 0) : null;
         }
 
-        private static AxisCalibration? ReadSpatialAxisInMicrometers(ResolutionLevelNode? level, string name)
+        private static AxisCalibration? ReadSpatialAxisInMicrometers(ResolutionLevelNode? level, string name) =>
+            InMicrometers(ImagePlaybackTiming.ReadZarrAxis(level, name));
+
+        private static AxisCalibration? InMicrometers(AxisCalibration? calibration)
         {
-            if (ImagePlaybackTiming.ReadZarrAxis(level, name) is not { } axis)
+            if (calibration is not { } axis)
                 return null;
             if (ImagePlaybackTiming.MicrometersPerLengthUnit(axis.Unit) is not double factor)
                 return axis;
@@ -3092,15 +3700,14 @@ namespace BioLib
             return double.IsFinite(scale) && scale > 0 && !(origin is double offset && !double.IsFinite(offset))
                 ? new AxisCalibration("micrometer", scale, origin) : null;
         }
-
-        private static Color GetFallbackLabelColor(int labelValue)
+        private static Color GetFallbackLabelColor(Int128 labelValue)
         {
             lock (s_labelColorLock)
             {
                 if (s_generatedLabelColors.TryGetValue(labelValue, out var cached))
                     return cached;
 
-                var color = ColorFromHsv((s_labelColorRandom.NextDouble() + (labelValue * 0.6180339887498949)) % 1.0);
+                var color = ColorFromHsv((s_labelColorRandom.NextDouble() + (labelValue.GetHashCode() * 0.6180339887498949)) % 1.0);
                 s_generatedLabelColors[labelValue] = color;
                 return color;
             }
@@ -3129,11 +3736,13 @@ namespace BioLib
                 default: r = value; g = p; b = q; break;
             }
 
-            return Color.FromArgb(
-                96,
-                (byte)Math.Clamp((int)Math.Round(r * 255.0), 0, 255),
-                (byte)Math.Clamp((int)Math.Round(g * 255.0), 0, 255),
-                (byte)Math.Clamp((int)Math.Round(b * 255.0), 0, 255));
+            return new Color
+            {
+                A = 96,
+                R = (byte)Math.Clamp((int)Math.Round(r * 255.0), 0, 255),
+                G = (byte)Math.Clamp((int)Math.Round(g * 255.0), 0, 255),
+                B = (byte)Math.Clamp((int)Math.Round(b * 255.0), 0, 255)
+            };
         }
 
         // =====================================================================

@@ -54,7 +54,10 @@ A .NET application & library for editing & annotating various microscopy image f
 
 1. Open **Run → GUI Recordings → Open GUI Recorder…** and choose **Record GUI**.
 2. Perform the mouse and keyboard actions you want to repeat. Choose **Stop GUI recording** or press **F12**, then choose **Save…** and name the recording.
-3. Select the recording under **Run → GUI Recordings** to play it. For a recording saved in a different folder, use **Open…** and **Play** in the recorder. Press **F12** to stop playback.
+3. Choose **Edit…** after recording or opening a file. Change the delay before an action, reorder actions, or select several actions to remove. Choose **Apply** and then **Save…** to write the changes to disk.
+4. Select the recording under **Run → GUI Recordings** to play it. For a recording saved in a different folder, use **Open…** and **Play** in the recorder. Press **F12** to stop playback.
+
+New recordings group dense pointer movements and keep more samples during drags. Select **Keep all pointer movements** before recording when the exact path matters. To reduce movements in a saved file, open it and choose **Edit… → Reduce pointer movements**.
 
 On macOS, allow BioGTK under **System Settings → Privacy & Security → Accessibility** if prompted. [Apple’s Accessibility permissions guide](https://support.apple.com/en-ie/guide/mac-help/mh43185/27/mac/27)
 

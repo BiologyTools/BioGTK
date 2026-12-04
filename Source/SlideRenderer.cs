@@ -263,34 +263,51 @@ namespace BioGTK
             return true;
         }
 
+        public Task<double?> SampleZarrPixelAsync(BioImage image, ZCT coordinate, int pixelX, int pixelY,
+            CancellationToken ct = default) => SampleZarrPixelAsync(image, coordinate, 0, pixelX, pixelY, ct);
+
         public async Task<double?> SampleZarrPixelAsync(
             BioImage image,
             ZCT coordinate,
+            int level,
             int pixelX,
             int pixelY,
             CancellationToken ct = default)
         {
-            if (image?.IsZarrSource != true || pixelX < 0 || pixelY < 0 ||
-                pixelX >= image.SizeX || pixelY >= image.SizeY)
+            if (image?.IsZarrSource != true || pixelX < 0 || pixelY < 0 || level < 0)
                 return null;
 
-            List<ResolutionLevelNode> levels = await GetDirectZarrLevelsAsync(image, ct).ConfigureAwait(false);
-            if (levels == null || levels.Count == 0)
+            var levels = image.Type != BioImage.ImageType.well && image.levels?.Count > 0
+                ? image.levels : await GetDirectZarrLevelsAsync(image, ct).ConfigureAwait(false);
+            if (levels == null || level >= levels.Count || level >= image.Resolutions.Count)
                 return null;
 
-            var plane = await levels[0].ReadTileAsync(
+            return await SampleZarrLevelAsync(image, levels[level], coordinate, level, pixelX, pixelY, ct).ConfigureAwait(false);
+        }
+
+        internal static async Task<double?> SampleZarrLevelAsync(BioImage image, ResolutionLevelNode source,
+            ZCT coordinate, int level, int pixelX, int pixelY, CancellationToken ct = default)
+        {
+            var resolution = image.Resolutions[level];
+            int width = image.Type == BioImage.ImageType.well ? image.SizeX : resolution.SizeX;
+            int height = image.Type == BioImage.ImageType.well ? image.SizeY : resolution.SizeY;
+            if (pixelX < 0 || pixelY < 0 || pixelX >= width || pixelY >= height)
+                return null;
+
+            var plane = await source.ReadTileAsync(
                 pixelX, pixelY, 1, 1,
                 z: coordinate.Z,
                 c: PackedZarrRgb.IsPacked(image) ? PackedZarrRgb.GetStoredChannel(coordinate.C, 0) : coordinate.C,
                 t: coordinate.T,
                 ct: ct).ConfigureAwait(false);
-            byte[] data = plane?.Data;
+            return DecodePixelSample(plane?.Data, resolution.PixelFormat);
+        }
+
+        internal static double? DecodePixelSample(byte[]? data, PixelFormat format)
+        {
             if (data == null || data.Length == 0)
                 return null;
 
-            PixelFormat format = image.Resolutions.Count > 0
-                ? image.Resolutions[0].PixelFormat
-                : PixelFormat.Format8bppIndexed;
             return format switch
             {
                 PixelFormat.Format16bppGrayScale or PixelFormat.Format48bppRgb

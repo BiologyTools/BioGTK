@@ -1,12 +1,14 @@
+extern alias BioFormats;
+
 using System.Globalization;
 using System.IO;
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 using AForge;
-using BitMiracle.LibTiff.Classic;
+using RandomAccessInputStream = BioFormats::loci.common.RandomAccessInputStream;
+using TiffParser = BioFormats::loci.formats.tiff.TiffParser;
 using ZarrNET.Core.Nodes;
 using ZarrNET.Core.OmeZarr.Metadata;
 
@@ -18,6 +20,10 @@ namespace BioGTK
         internal const string RequestedIntervalKey = "requestedIntervalSeconds";
         private const string CaptureExposureNamespace = "urn:bioimager:capture-exposure:1";
         internal const string RequestedExposureKey = "requestedExposureMilliseconds";
+        private const string RecoveryNamespace = "urn:bioimager:time-lapse-recovery:1";
+        internal const string RecoveryKey = "timeLapseRecovery";
+        private const string PlannedTimePointsKey = "plannedTimePoints";
+        private const string RecoveredTimePointsKey = "recoveredTimePoints";
         internal const string PlaneElapsedKey = "planeElapsedSeconds";
         internal const string PlaneExposureKey = "planeExposureSeconds";
         internal const string PlaneStageXKey = "planeStageXMicrometers";
@@ -25,6 +31,7 @@ namespace BioGTK
         internal const string PlaneFocusKey = "planeFocusMicrometers";
         internal const string PlaneChannelSuffix = "ByChannel";
         private static readonly XNamespace MosaicFieldNamespace = "urn:bioimager:mosaic-fields:1";
+        private static readonly XNamespace PlaneChecksumNamespace = "urn:bioimager:plane-checksums:1";
         private static readonly XNamespace PyramidChecksumNamespace = "urn:bioimager:pyramid-checksums:1";
         private static readonly XNamespace SourceFieldNamespace = "urn:bioimager:source-field:1";
         internal const string SourceFieldKey = "sourceField";
@@ -37,6 +44,8 @@ namespace BioGTK
 
         private readonly int timepoints;
         private readonly Func<ZCT, PlaneTiming> planeTimingAt;
+
+        internal readonly record struct RecoveryCounts(int Planned, int Recovered);
 
         internal readonly record struct AxisCalibration(string? Unit, double Scale, double? Origin = null);
 
@@ -77,6 +86,7 @@ namespace BioGTK
             };
         }
 
+        internal RecoveryCounts? Recovery { get; private init; }
         internal MosaicFieldSource? SourceField { get; private init; }
         internal TiffSpatialCalibration? TiffCalibration { get; private init; }
         internal DateTimeOffset? AcquisitionStartUtc { get; private init; }
@@ -85,7 +95,8 @@ namespace BioGTK
         internal double? NominalIntervalSeconds { get; }
         internal JsonElement ZarrMosaicFields { get; private init; }
         internal XElement? TiffMosaicFields { get; private init; }
-        internal string? TiffMosaicPyramidChecksums { get; private init; }
+        internal string? TiffPlaneChecksums { get; private init; }
+        internal string? TiffPyramidChecksums { get; private init; }
         internal bool HasMosaicFieldRecords { get; private init; }
 
         private ImagePlaybackTiming(int timepoints, Func<ZCT, PlaneTiming> planeTimingAt, double? nominalSeconds)
@@ -115,7 +126,11 @@ namespace BioGTK
             int series = image.series;
             int timepoints = image.SizeT;
             var usage = forExport ? TiffMetadataUsage.AcquisitionCsv : TiffMetadataUsage.Playback;
-            return await Task.Run(() => ReadTiff(path, series, timepoints, usage, token), token).ConfigureAwait(false);
+            var timing = await Task.Run(() => ReadTiff(path, series, timepoints, usage, token), token).ConfigureAwait(false);
+            if (timing == null && !forExport && timepoints > 1 && PositiveNumber(image.frameInterval) is double interval)
+                return new ImagePlaybackTiming(timepoints, _ => default, interval);
+
+            return timing;
         }
 
         internal static ImagePlaybackTiming? ReadTiffAcquisitionTiming(BioImage image, CancellationToken token)
@@ -128,9 +143,7 @@ namespace BioGTK
 
         private static bool IsTiffPath(string path)
         {
-            string extension = Path.GetExtension(path);
-            return string.Equals(extension, ".tif", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(extension, ".tiff", StringComparison.OrdinalIgnoreCase);
+            return Path.GetExtension(path).ToLowerInvariant() is ".tif" or ".tiff" or ".tf2" or ".tf8" or ".btf";
         }
 
         internal double? GetIntervalSeconds(ZCT coordinate)
@@ -153,6 +166,8 @@ namespace BioGTK
             var values = new List<string>(5);
             if (SourceField is { } source)
                 values.Add(source.Describe());
+            if (Recovery is { } recovery)
+                values.Add($"Recovered {recovery.Recovered:N0} of {recovery.Planned:N0} planned time points");
             if (plane.ElapsedSeconds is double seconds)
                 values.Add($"Elapsed {seconds:G6} s");
             double? milliseconds = plane.ExposureSeconds * 1000;
@@ -185,11 +200,13 @@ namespace BioGTK
             var channelExposure = ReadZarrTable(camera, PlaneExposureKey + PlaneChannelSuffix);
             double? requestedExposure = ReadPositiveZarrNumber(camera, RequestedExposureKey);
             double? requestedInterval = ReadPositiveZarrNumber(camera, RequestedIntervalKey);
+            nominalSeconds ??= requestedInterval;
             var sourceField = ReadZarrFieldSource(camera, level);
+            var recovery = ReadZarrRecovery(camera, image.SizeT);
             if (!forExport && elapsed.ValueKind != JsonValueKind.Array &&
                 exposure.ValueKind != JsonValueKind.Array && channelElapsed.ValueKind != JsonValueKind.Array &&
                 channelExposure.ValueKind != JsonValueKind.Array && !nominalSeconds.HasValue &&
-                !requestedExposure.HasValue && !requestedInterval.HasValue && sourceField == null)
+                !requestedExposure.HasValue && !requestedInterval.HasValue && sourceField == null && recovery == null)
                 return null;
 
             var stageX = ReadExportTable(PlaneStageXKey);
@@ -214,12 +231,38 @@ namespace BioGTK
                 RequestedExposureMilliseconds = requestedExposure,
                 RequestedIntervalSeconds = requestedInterval,
                 SourceField = sourceField,
+                Recovery = recovery,
                 HasMosaicFieldRecords = fields.ValueKind == JsonValueKind.Object,
                 ZarrMosaicFields = fields
             };
 
             JsonElement ReadExportTable(string key) => forExport ? ReadZarrTable(camera, key) : default;
         }
+
+        internal static RecoveryCounts? ReadZarrRecovery(JsonElement camera, int timepoints)
+        {
+            if (camera.ValueKind != JsonValueKind.Object || !camera.TryGetProperty(RecoveryKey, out var counts) ||
+                counts.ValueKind != JsonValueKind.Object)
+                return null;
+            return ValidateRecovery(ReadCount(PlannedTimePointsKey), ReadCount(RecoveredTimePointsKey), timepoints);
+
+            int? ReadCount(string key) => counts.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.Number &&
+                value.TryGetInt32(out int count) ? count : null;
+        }
+
+        private static RecoveryCounts? ReadTiffRecovery(XElement root, XElement image, int timepoints)
+        {
+            XNamespace ome = image.Name.Namespace;
+            var entries = FindImageAnnotation(root, image, "MapAnnotation", RecoveryNamespace)?.Element(ome + "Value")?.Elements(ome + "M");
+            return ValidateRecovery(ReadCount(PlannedTimePointsKey), ReadCount(RecoveredTimePointsKey), timepoints);
+
+            int? ReadCount(string key) => int.TryParse(entries?.FirstOrDefault(item => (string?)item.Attribute("K") == key)?.Value,
+                NumberStyles.Integer, CultureInfo.InvariantCulture, out int count) ? count : null;
+        }
+
+        private static RecoveryCounts? ValidateRecovery(int? planned, int? recovered, int timepoints) =>
+            planned is int target && target >= 2 && recovered is int saved && saved > 0 && saved == timepoints && saved <= target
+                ? new RecoveryCounts(target, saved) : null;
 
         internal static MosaicFieldSource? ReadZarrFieldSource(JsonElement camera, ResolutionLevelNode? level)
         {
@@ -291,17 +334,16 @@ namespace BioGTK
             camera.ValueKind == JsonValueKind.Object && camera.TryGetProperty(name, out var value) &&
             value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out double number) ? PositiveNumber(number) : null;
 
-        internal static AxisCalibration? ReadZarrAxis(ResolutionLevelNode? level, string axisName)
-        {
-            if (level == null)
-                return null;
+        internal static AxisCalibration? ReadZarrAxis(ResolutionLevelNode? level, string axisName) =>
+            level == null ? null : ReadZarrAxis(level.EffectiveAxes, level.Dataset.CoordinateTransformations,
+                level.Multiscale.CoordinateTransformations, axisName);
 
-            int axis = Array.FindIndex(level.EffectiveAxes, entry => entry.Name == axisName);
+        internal static AxisCalibration? ReadZarrAxis(AxisMetadata[] axes, CoordinateTransformation[]? dataset,
+            CoordinateTransformation[]? group, string axisName)
+        {
+            int axis = Array.FindIndex(axes, entry => entry.Name == axisName);
             if (axis < 0)
                 return null;
-
-            var dataset = level.Dataset.CoordinateTransformations;
-            var group = level.Multiscale.CoordinateTransformations;
             double groupScale = ScaleAt(group, axis);
             double scale = ScaleAt(dataset, axis) * groupScale;
             if (PositiveNumber(scale) == null)
@@ -311,7 +353,7 @@ namespace BioGTK
             double? groupOffset = TranslationAt(group, axis);
             double? origin = datasetOffset.HasValue || groupOffset.HasValue
                 ? (datasetOffset ?? 0) * groupScale + (groupOffset ?? 0) : null;
-            return new AxisCalibration(level.EffectiveAxes[axis].Unit, scale,
+            return new AxisCalibration(axes[axis].Unit, scale,
                 origin is double offset && double.IsFinite(offset) ? offset : null);
         }
 
@@ -364,8 +406,8 @@ namespace BioGTK
                 var (requestedExposure, requestedInterval) = ReadRequestedSettings(image);
                 double? nominalSeconds = PositiveNumber(ReadSeconds(pixels, "TimeIncrement")) ?? requestedInterval;
                 bool readStage = usage != TiffMetadataUsage.Playback;
-                TiffSpatialCalibration? calibration = usage == TiffMetadataUsage.ZarrConversion
-                    ? ReadTiffSpatialCalibration(image, pixels) : null;
+                TiffSpatialCalibration? calibration = usage == TiffMetadataUsage.AcquisitionCsv
+                    ? null : ReadTiffSpatialCalibration(image, pixels);
                 DateTimeOffset? acquisitionStart = readStage
                     ? ReadAcquisitionTimestamp((string?)image.Element(ome + "AcquisitionDate")) : null;
                 var planeTimings = new Dictionary<ZCT, PlaneTiming>();
@@ -387,6 +429,7 @@ namespace BioGTK
 
                 var root = image.Document!.Root!;
                 var sourceField = ReadTiffFieldSource(root, image);
+                var recovery = ReadTiffRecovery(root, image, timepoints);
                 if (sourceField != null)
                 {
                     var spatial = calibration ?? ReadTiffSpatialCalibration(image, pixels);
@@ -395,11 +438,14 @@ namespace BioGTK
                 var mosaic = readStage ? FindImageAnnotation(root, image, "XMLAnnotation", MosaicFieldNamespace) : null;
                 if (usage != TiffMetadataUsage.AcquisitionCsv && planeTimings.Count == 0 &&
                     !nominalSeconds.HasValue && !requestedExposure.HasValue && !acquisitionStart.HasValue &&
-                    mosaic == null && !calibration.HasValue && sourceField == null)
+                    mosaic == null && !calibration.HasValue && sourceField == null && recovery == null)
                     return null;
 
-                var pyramidChecksums = usage == TiffMetadataUsage.ZarrConversion && mosaic != null
-                    ? FindImageAnnotation(root, image, "XMLAnnotation", PyramidChecksumNamespace) : null;
+                string? ReadChecksums(XNamespace annotationNamespace, string name) =>
+                    usage == TiffMetadataUsage.ZarrConversion
+                        ? FindImageAnnotation(root, image, "XMLAnnotation", annotationNamespace)?
+                            .Element(ome + "Value")?.Element(annotationNamespace + name)?.Value
+                        : null;
                 return new ImagePlaybackTiming(timepoints, coordinate => planeTimings.GetValueOrDefault(coordinate), nominalSeconds)
                 {
                     TiffCalibration = calibration,
@@ -407,14 +453,15 @@ namespace BioGTK
                     RequestedExposureMilliseconds = requestedExposure,
                     RequestedIntervalSeconds = requestedInterval,
                     SourceField = sourceField,
+                    Recovery = recovery,
                     HasMosaicFieldRecords = mosaic != null,
                     TiffMosaicFields = mosaic?.Element(ome + "Value")?.Element(MosaicFieldNamespace + "MosaicFields"),
-                    TiffMosaicPyramidChecksums =
-                        (string?)pyramidChecksums?.Element(ome + "Value")?.Element(PyramidChecksumNamespace + "PyramidChecksums")
+                    TiffPlaneChecksums = ReadChecksums(PlaneChecksumNamespace, "PlaneChecksums"),
+                    TiffPyramidChecksums = ReadChecksums(PyramidChecksumNamespace, "PyramidChecksums")
                 };
             }
             catch (Exception ex) when (usage != TiffMetadataUsage.AcquisitionCsv &&
-                (ex is IOException or UnauthorizedAccessException or XmlException or ArgumentException))
+                (ex is IOException or UnauthorizedAccessException or XmlException or ArgumentException or java.io.IOException))
             {
                 System.Diagnostics.Trace.WriteLine($"Unable to read acquisition metadata for {path}: {ex.Message}");
                 return null;
@@ -423,12 +470,14 @@ namespace BioGTK
 
         private static XElement? ReadTiffImage(string path, int series, int timepoints)
         {
-            using var tiff = Tiff.Open(path, "r");
-            var description = tiff?.GetField(TiffTag.IMAGEDESCRIPTION);
-            if (description == null)
-                return null;
+            string? description;
+            var input = new RandomAccessInputStream(path);
+            try { description = new TiffParser(input).getComment(); }
+            finally { input.close(); }
 
-            string xml = Encoding.UTF8.GetString(description[0].ToByteArray()).TrimEnd('\0');
+            if (string.IsNullOrEmpty(description))
+                return null;
+            string xml = description.TrimEnd('\0');
             if (!xml.TrimStart().StartsWith("<", StringComparison.Ordinal))
                 return null;
 

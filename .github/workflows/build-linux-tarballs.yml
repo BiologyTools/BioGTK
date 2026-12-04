@@ -61,6 +61,7 @@ jobs:
         shell: bash
         env:
           RID: ${{ matrix.rid }}
+          BioGTKLinuxIkvmVersion: ${{ vars.BIOGTK_LINUX_IKVM_VERSION }}
         run: |
           # The launcher in .github/macos is also used for Linux. Its entry point only initializes GTK.
           version="${RELEASE_TAG#Release-}"
@@ -70,9 +71,11 @@ jobs:
           if [[ -f Images/Bio.ico && ! -e Images/bio.ico ]]; then
             ln -s Bio.ico Images/bio.ico
           fi
-          # Use the same complete Linux IKVM runtime as the existing 6.7.1 x64 release.
-          # Its IKVM11 dependency supplies compile-time APIs but omits IKVM.Java.dll on Linux.
-          cat > "$RUNNER_TEMP/BioGTK.Linux.targets" <<'XML'
+          linux_targets="$PWD/Source/packaging/BioGTK.Linux.targets"
+          # Earlier release tags predate the shared targets.
+          if [[ ! -f "$linux_targets" ]]; then
+            linux_targets="$RUNNER_TEMP/BioGTK.Linux.targets"
+            cat > "$linux_targets" <<'XML'
           <Project>
             <ItemGroup>
               <PackageReference Include="IKVM11" Version="8.15.5" ExcludeAssets="runtime" />
@@ -80,9 +83,10 @@ jobs:
             </ItemGroup>
           </Project>
           XML
+          fi
           dotnet publish .github/macos/BioGTKApp.csproj -c Release -r "$RID" --self-contained true \
             -p:RuntimeIdentifiers="$RID" -p:GeneratePackageOnBuild=false -p:RestoreNoHttpCache=true \
-            -p:CustomAfterMicrosoftCommonTargets="$RUNNER_TEMP/BioGTK.Linux.targets" -o "$publish"
+            -p:CustomAfterMicrosoftCommonTargets="$linux_targets" -o "$publish"
 
           test -x "$publish/BioGTKApp"
           test -s "$publish/BioGTK.dll"

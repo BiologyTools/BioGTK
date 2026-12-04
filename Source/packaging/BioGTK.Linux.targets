@@ -1,0 +1,27 @@
+<Project>
+  <PropertyGroup>
+    <BioGTKLinuxIkvmVersion Condition="'$(BioGTKLinuxIkvmVersion)' == ''">8.15.5</BioGTKLinuxIkvmVersion>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(RuntimeIdentifier)' == 'linux-x64' Or '$(RuntimeIdentifier)' == 'linux-arm64'">
+    <PackageReference Include="IKVM11" Version="$(BioGTKLinuxIkvmVersion)" GeneratePathProperty="true" />
+  </ItemGroup>
+
+  <Target Name="UseMatchingLinuxIkvmRuntime" AfterTargets="ComputeResolvedFilesToPublishList"
+          Condition="'$(MSBuildProjectName)' == 'BioGTKApp' And ('$(RuntimeIdentifier)' == 'linux-x64' Or '$(RuntimeIdentifier)' == 'linux-arm64')">
+    <PropertyGroup>
+      <_LinuxIkvmDirectory>$(PkgIKVM11)/runtimes/linux/lib/net8.0</_LinuxIkvmDirectory>
+    </PropertyGroup>
+    <ItemGroup>
+      <_LinuxIkvmAssembly Include="$(_LinuxIkvmDirectory)/IKVM.CoreLib.dll" RelativePath="IKVM.CoreLib.dll" />
+      <_LinuxIkvmAssembly Include="$(_LinuxIkvmDirectory)/IKVM.Java.dll" RelativePath="IKVM.Java.dll" />
+      <_LinuxIkvmAssembly Include="$(_LinuxIkvmDirectory)/IKVM.Runtime.dll" RelativePath="IKVM.Runtime.dll" />
+    </ItemGroup>
+    <Error Condition="!Exists('%(_LinuxIkvmAssembly.Identity)')"
+           Text="IKVM11 $(BioGTKLinuxIkvmVersion) lacks the Linux runtime file %(_LinuxIkvmAssembly.RelativePath). Supply a complete IKVM11 package via BioGTKLinuxIkvmVersion." />
+    <ItemGroup>
+      <!-- Publish the assemblies together even if project references contributed copies. -->
+      <ResolvedFileToPublish Remove="@(_LinuxIkvmAssembly)" MatchOnMetadata="RelativePath" MatchOnMetadataOptions="PathLike" />
+      <ResolvedFileToPublish Include="@(_LinuxIkvmAssembly)" CopyToPublishDirectory="Always" />
+    </ItemGroup>
+  </Target>
+</Project>

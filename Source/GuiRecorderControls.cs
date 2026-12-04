@@ -15,7 +15,9 @@ namespace BioGTK
         private readonly Button start = new Button("Record GUI");
         private readonly Button play = new Button("Play");
         private readonly Button open = new Button("Open…");
+        private readonly Button edit = new Button("Edit…");
         private readonly Button save = new Button("Save…");
+        private readonly CheckButton keepMotion = new("Keep all pointer movements");
         private readonly Label status = new Label($"Record desktop mouse and keyboard input. Use Stop or press {StopShortcut} to finish.") { Xalign = 0, LineWrap = true };
         private GuiRecording? recording;
         private bool hasUnsavedRecording;
@@ -25,13 +27,16 @@ namespace BioGTK
             this.owner = owner;
             BorderWidth = 6;
             var buttons = new Box(Orientation.Horizontal, 6);
-            foreach (var button in new[] { start, play, open, save })
+            foreach (var button in new[] { start, play, open, edit, save })
                 buttons.PackStart(button, false, false, 0);
             PackStart(buttons, false, false, 0);
+            keepMotion.TooltipText = "Keep every pointer sample for workflows that depend on the exact movement path.";
+            PackStart(keepMotion, false, false, 0);
             PackStart(status, false, false, 0);
             start.Clicked += async (_, _) => await RunAsync(capture: true);
             play.Clicked += async (_, _) => await RunAsync(capture: false);
             open.Clicked += (_, _) => ChooseFile(saving: false);
+            edit.Clicked += (_, _) => EditRecording();
             save.Clicked += (_, _) => ChooseFile(saving: true);
             UpdateButtons();
         }
@@ -44,6 +49,7 @@ namespace BioGTK
             if (!capture && (selected == null || !ConfirmPlayback(owner, selected)))
                 return;
 
+            bool keepAllMovements = keepMotion.Active;
             UpdateButtons(busy: true);
             owner.Hide();
             GuiRecordingStopWindow? stopWindow = null;
@@ -67,6 +73,8 @@ namespace BioGTK
                         });
                     }
                     captured = await pending.ConfigureAwait(false);
+                    if (!keepAllMovements)
+                        captured = captured.CompactPointerMotion();
                     message = captured.Events.Count > 0 ? $"Recorded {captured.Events.Count} input events." : "No GUI input recorded.";
                 }
                 else
@@ -134,11 +142,27 @@ namespace BioGTK
 
         private void UpdateButtons(bool busy = false)
         {
-            start.Sensitive = open.Sensitive = !busy;
-            play.Sensitive = save.Sensitive = !busy && recording?.Events.Count > 0;
+            start.Sensitive = open.Sensitive = keepMotion.Sensitive = !busy;
+            play.Sensitive = edit.Sensitive = !busy && recording?.Events.Count > 0;
+            save.Sensitive = !busy && recording != null;
             play.TooltipText = recording?.NeedsPointerStart == true
                 ? $"During the two-second countdown, place the pointer at the recording’s starting point. Press {StopShortcut} to stop."
                 : $"Playback begins after two seconds. Press {StopShortcut} to stop.";
+        }
+
+        private void EditRecording()
+        {
+            if (recording is not { } selected)
+                return;
+
+            using var editor = new GuiRecordingEditor(owner, selected);
+            if (editor.Run() != (int)ResponseType.Apply)
+                return;
+
+            recording = editor.GetRecording();
+            hasUnsavedRecording = true;
+            status.Text = WithPointerInstructions($"Edited recording. {recording.Events.Count} actions.", recording);
+            UpdateButtons();
         }
 
         private static string WithPointerInstructions(string message, GuiRecording? selected) =>
