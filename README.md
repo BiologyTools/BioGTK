@@ -119,6 +119,10 @@ on regular images and stacks in a separate Fiji or ImageJ installation, set
 
 Pyramidal image commands use bundled ImageJ for tile and level processing.
 
+## Open an image in QuPath
+
+On Windows x64, build the `QuPathLauncher` project from the QuPath.NET repository. Set `QuPathLauncherPath` in `%LOCALAPPDATA%\BioGTK\Settings.txt` to the full path of `QuPathLauncher.exe` and restart BioGTK. Select an image opened from a local file and choose **File → Open in QuPath**. QuPath opens the source file in a separate window.
+
 ## Examples
 First you need to setup your project as a GTK project with .NET 8.0 as the target. 
 Then in between Gtk.Application.Init() and Gtk.Application.Run() use the library as you please.

@@ -485,6 +485,8 @@ namespace BioGTK
         [Builder.Object]
         private MenuItem openQuPathProject;
         [Builder.Object]
+        private MenuItem openInQuPath;
+        [Builder.Object]
         private MenuItem addImagesToTabMenu;
         [Builder.Object]
         private MenuItem saveNumPyBut;
@@ -1210,6 +1212,7 @@ namespace BioGTK
             openOMESeriesMenu.Activated += openOMESeriesMenuClick;
             openSeriesMenu.Activated += openSeriesMenuClick;
             openQuPathProject.ButtonPressEvent += openQuPathProjectMenuClick;
+            openInQuPath.Activated += OpenInQuPath_Activated;
             addImagesToTabMenu.ButtonPressEvent += addImagesToTabMenuClick;
             addOMEImagesToTab.ButtonPressEvent += addOMEImagesToTabClick;
             openZarr.ButtonPressEvent += OpenZarr_ButtonPressEvent;
@@ -2395,6 +2398,42 @@ namespace BioGTK
                 }
             }
             return opened.ToArray();
+        }
+
+        private void OpenInQuPath_Activated(object sender, EventArgs args)
+        {
+            try
+            {
+                if (!OperatingSystem.IsWindows())
+                    throw new InvalidOperationException("The QuPath.NET launcher is available for Windows x64.");
+
+                string source = ImageView.SelectedImage?.SourceFile;
+                if (!File.Exists(source))
+                    throw new InvalidOperationException("Select an image opened from a local file.");
+
+                string launcher = BioLib.Settings.GetSettings("QuPathLauncherPath").Trim().Trim('"');
+                if (!System.IO.Path.IsPathFullyQualified(launcher) || !File.Exists(launcher) ||
+                    !string.Equals(System.IO.Path.GetExtension(launcher), ".exe", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Set QuPathLauncherPath in BioGTK's Settings.txt to the full path of QuPathLauncher.exe, then restart BioGTK.");
+
+                var start = new ProcessStartInfo(launcher)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WorkingDirectory = System.IO.Path.GetDirectoryName(launcher)
+                };
+                start.ArgumentList.Add(System.IO.Path.GetFullPath(source));
+                using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start QuPath.");
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or IOException or
+                UnauthorizedAccessException or Win32Exception)
+            {
+                using var dialog = new MessageDialog(this, DialogFlags.Modal, MessageType.Error,
+                    ButtonsType.Ok, "{0}", ex.Message);
+                dialog.Title = "Open in QuPath";
+                dialog.Run();
+                dialog.Destroy();
+            }
         }
 
         private async void openQuPathProjectMenuClick(object sender, EventArgs a)

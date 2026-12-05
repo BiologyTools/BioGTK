@@ -83,6 +83,13 @@
                       </object>
                     </child>
                     <child>
+                      <object class="GtkMenuItem" id="openInQuPath">
+                        <property name="visible">True</property>
+                        <property name="can-focus">False</property>
+                        <property name="label" translatable="yes">Open in QuPath</property>
+                      </object>
+                    </child>
+                    <child>
                       <object class="GtkSeparatorMenuItem">
                         <property name="visible">True</property>
                         <property name="can-focus">False</property>
