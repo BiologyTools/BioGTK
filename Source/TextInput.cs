@@ -102,6 +102,7 @@ namespace BioGTK
                 var ro = editTarget ?? ImageView.SelectedImage?.Annotations.FirstOrDefault(roi => roi?.Selected == true);
                 if (ro == null)
                     return;
+                using var edit = AnnotationHistory.Begin(ImageView.SelectedImage, "edit annotation text");
                 ro.Text = textinputBox.Text;
                 string s = fontBut.Font;
                 s = s.Replace(",", "");

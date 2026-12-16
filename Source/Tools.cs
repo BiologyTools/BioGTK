@@ -21,6 +21,35 @@ namespace BioGTK
     /// </summary>
     public class Tools : Gtk.Window
     {
+        private IDisposable annotationGesture;
+        private ImageCommandHistory pixelGesture;
+        private BioImage annotationGestureImage;
+        private Tool.Type annotationGestureTool;
+
+        internal void FinishAnnotationGesture()
+        {
+            var annotationEdit = annotationGesture;
+            var pixelEdit = pixelGesture;
+            annotationGesture = null;
+            pixelGesture = null;
+            annotationGestureImage = null;
+            try { pixelEdit?.Complete(); }
+            catch (Exception error) { ImageCommandHistory.ReportError(error); }
+            finally
+            {
+                pixelEdit?.Dispose();
+                annotationEdit?.Dispose();
+            }
+        }
+
+        internal void ResetAnnotationGesture()
+        {
+            FinishAnnotationGesture();
+            roi = null;
+            lineInProgress = null;
+            shapeDrag = null;
+            GetTool(Tool.Type.move).Rectangle = new RectangleD();
+        }
 
 #pragma warning disable 649
 
@@ -224,6 +253,7 @@ namespace BioGTK
             }
             if (tool == null)
                 return;
+            FinishAnnotationGesture();
             currentTool = tool;
             if (tool.type == Tool.Type.color1)
                 Color1Click();
@@ -331,6 +361,25 @@ namespace BioGTK
             if (App.viewer == null || currentTool == null || ImageView.SelectedImage == null)
                 return;
 
+            if (buts.Event.Button == 1)
+            {
+                if (annotationGestureImage != ImageView.SelectedImage || annotationGestureTool != currentTool.type)
+                    FinishAnnotationGesture();
+                if (annotationGesture == null && pixelGesture == null)
+                {
+                    var image = ImageView.SelectedImage;
+                    annotationGestureTool = currentTool.type;
+                    if (currentTool.type is Tool.Type.brush or Tool.Type.eraser or Tool.Type.bucket)
+                    {
+                        try { pixelGesture = new ImageCommandHistory(image, currentTool.type.ToString()); }
+                        catch (Exception error) { ImageCommandHistory.ReportError(error); return; }
+                    }
+                    else
+                        annotationGesture = AnnotationHistory.Begin(image, currentTool.type == Tool.Type.move
+                            ? "move or resize annotations" : "edit annotations");
+                    annotationGestureImage = image;
+                }
+            }
             Plugins.MouseDown(ImageView.SelectedImage, e, buts);
             Scripting.UpdateState(Scripting.State.GetDown(e, buts.Event.Button));
 
@@ -377,6 +426,11 @@ namespace BioGTK
         public void ToolUp(PointD e, ButtonReleaseEventArgs buts)
         {
             if (App.viewer == null || currentTool == null || ImageView.SelectedImage == null)
+            {
+                FinishAnnotationGesture();
+                return;
+            }
+            if (currentTool.type == Tool.Type.bucket && pixelGesture == null)
                 return;
 
             Plugins.MouseUp(ImageView.SelectedImage, e, buts);
@@ -423,11 +477,16 @@ namespace BioGTK
                 default:
                     break;
             }
+            if (buts.Event.Button == 1 &&
+                !(currentTool.type is Tool.Type.polygon or Tool.Type.freeform && selectedROI?.closed == false))
+                FinishAnnotationGesture();
         }
 
         public void ToolMove(PointD e, MotionNotifyEventArgs buts)
         {
             if (App.viewer == null)
+                return;
+            if (currentTool.type is Tool.Type.brush or Tool.Type.eraser && pixelGesture == null)
                 return;
 
             Plugins.MouseMove(ImageView.SelectedImage, e, buts);

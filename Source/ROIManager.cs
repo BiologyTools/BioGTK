@@ -92,41 +92,49 @@ namespace Bio
         private static Dictionary<string, ROI> rts = new Dictionary<string, ROI>();
         public static Dictionary<string, ROI> rois
         {
-            get
+            get => rts;
+            set => rts = value;
+        }
+        private bool updatingFields;
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ROI, AnnotationKey> annotationKeys = new();
+        private sealed record AnnotationKey(string Value);
+        private static string KeyFor(ROI annotation) => string.IsNullOrEmpty(annotation.id)
+            ? annotationKeys.GetValue(annotation, _ => new AnnotationKey(Guid.NewGuid().ToString())).Value
+            : annotation.id;
+
+        private IDisposable BeginAnnotationEdit(string description = "edit annotation properties") =>
+            AnnotationHistory.Begin(Images.images.FirstOrDefault(b => b.Annotations.Contains(anno))
+                ?? ImageView.SelectedImage, description);
+
+        private void LoadAnnotationFields()
+        {
+            updatingFields = true;
+            try
             {
-                ROI[] selectedAnnotations = ImageView.SelectedImage?.Annotations?.ToArray() ?? Array.Empty<ROI>();
-                foreach (var item in selectedAnnotations)
-                {
-                    if (item == null)
-                        continue;
-                    if(!rts.ContainsKey(item.id))
-                    {
-                        if (item.id == "" || item.id == null)
-                            item.id = rng.Next(0,999999999).ToString();
-                        rts.Add(item.id, item);
-                    }
-                }
-                if (App.viewer != null && ImageView.SelectedImage != null)
-                {
-                    ROI[] overlays = App.viewer.GetZarrLabelOverlaysForImage(ImageView.SelectedImage).ToArray();
-                    foreach (var item in overlays)
-                    {
-                        if (item == null)
-                            continue;
-                        if (!rts.ContainsKey(item.id))
-                        {
-                            if (item.id == "" || item.id == null)
-                                item.id = rng.Next(0, 999999999).ToString();
-                            rts.Add(item.id, item);
-                        }
-                    }
-                }
-                return rts;
+                xBox.Value = anno.X;
+                yBox.Value = anno.Y;
+                wBox.Value = anno.W;
+                hBox.Value = anno.H;
+                zBox.Value = anno.coord.Z;
+                cBox.Value = anno.coord.C;
+                tBox.Value = anno.coord.T;
+                rBox.Value = anno.strokeColor.R;
+                gBox.Value = anno.strokeColor.G;
+                bBox.Value = anno.strokeColor.B;
+                widthBox.Value = anno.strokeWidth;
+                idBox.Text = anno.id;
+                textBox.Text = anno.Text;
+                typeLabel.Text = anno.type.ToString();
+                UpdatePointBox();
             }
-            set 
-            {
-                rts = value;
-            }
+            finally { updatingFields = false; }
+        }
+
+        internal void RefreshAfterHistory()
+        {
+            anno = ImageView.SelectedImage?.Annotations.FirstOrDefault(r => r.Selected) ?? new ROI();
+            LoadAnnotationFields();
+            UpdateAnnotationList();
         }
         public static ROIManager Create()
         {
@@ -139,6 +147,8 @@ namespace Bio
         {
             _builder = builder;
             builder.Autoconnect(this);
+            KeyPressEvent += (_, args) => AnnotationHistoryUi.HandleShortcut(this, args);
+            AnnotationHistoryUi.AddItems(menu);
             xBox.ValueChanged += xBox_ValueChanged;
             yBox.ValueChanged += yBox_ValueChanged;
             wBox.ValueChanged += wBox_ValueChanged;
@@ -257,6 +267,8 @@ namespace Bio
         /// converted into an ROI object and added to the list of annotations
         public void PasteSelection()
         {
+            App.tools?.FinishAnnotationGesture();
+            using var edit = AnnotationHistory.Begin(ImageView.SelectedImage, "paste annotations");
             Clipboard clipboard = Clipboard.Get(Gdk.Selection.Clipboard);
             string text = clipboard.WaitForText();
             string[] sts = text.Split(BioImage.NewLine);
@@ -286,6 +298,7 @@ namespace Bio
 
         private void MenuDelete_ButtonPressEvent(object o, ButtonPressEventArgs args)
         {
+            using var edit = BeginAnnotationEdit("delete annotation");
             if (anno != null && ImageView.SelectedImage != null)
             {
                 // Remove the selected annotation
@@ -313,6 +326,7 @@ namespace Bio
 
         private void ROIManager_FocusInEvent(object o, FocusInEventArgs args)
         {
+            App.tools?.FinishAnnotationGesture();
             UpdateAnnotationList();
         }
 
@@ -346,22 +360,8 @@ namespace Bio
                         anno = rois[id];
                         if (App.viewer != null)
                             App.viewer.SetCoordinate(anno.coord.Z, anno.coord.C, anno.coord.T);
-                        xBox.Value = anno.X;
-                        yBox.Value = anno.Y;
-                        wBox.Value = anno.W;
-                        hBox.Value = anno.H;
-                        zBox.Value = anno.coord.Z;
-                        cBox.Value = anno.coord.C;
-                        tBox.Value = anno.coord.T;
-                        rBox.Value = anno.strokeColor.R;
-                        gBox.Value = anno.strokeColor.G;
-                        bBox.Value = anno.strokeColor.B;
-                        widthBox.Value = anno.strokeWidth;
-                        idBox.Text = anno.id;
-                        textBox.Text = anno.Text;
-                        typeLabel.Text = anno.type.ToString();
+                        LoadAnnotationFields();
                         imageNameLabel.Text = ImageView.SelectedImage.Filename;
-                        UpdatePointBox();
                         if (ImageView.SelectedImage.isPyramidal)
                         {
                             App.viewer.PyramidalOrigin = new PointD((int)(anno.X), (int)(anno.Y));
@@ -452,16 +452,9 @@ namespace Bio
                 {
                     if (r == null)
                         continue;
-                    if (r.id == "")
-                    {
-                        store.AppendValues(iter, r.type.ToString(), rng.Next(), r.Text, r.BoundingBox.ToString());
-                    }
-                    else
-                    {
-                        if(!rois.ContainsKey(r.id))
-                        rois.Add(r.id, r);
-                        store.AppendValues(iter, r.type.ToString(), r.id, r.Text, r.BoundingBox.ToString());
-                    }
+                    string key = KeyFor(r);
+                    rts[key] = r;
+                    store.AppendValues(iter, r.type.ToString(), key, r.Text, r.BoundingBox.ToString());
                 }
                 if (App.viewer != null)
                 {
@@ -470,16 +463,9 @@ namespace Bio
                     {
                         if (r == null || annotationSet.Contains(r))
                             continue;
-                        if (r.id == "")
-                        {
-                            store.AppendValues(iter, r.type.ToString(), rng.Next(), r.Text, r.BoundingBox.ToString());
-                        }
-                        else
-                        {
-                            if (!rois.ContainsKey(r.id))
-                                rois.Add(r.id, r);
-                            store.AppendValues(iter, r.type.ToString(), r.id, r.Text, r.BoundingBox.ToString());
-                        }
+                        string key = KeyFor(r);
+                        rts[key] = r;
+                        store.AppendValues(iter, r.type.ToString(), key, r.Text, r.BoundingBox.ToString());
                     }
                 }
             }
@@ -499,6 +485,7 @@ namespace Bio
         /// @return The ROI object is being returned.
         public void updateROI(int index, ROI an)
         {
+            using var edit = AnnotationHistory.Begin(ImageView.SelectedImage, "replace annotation");
             if (ImageView.SelectedImage == null)
                 return;
             ImageView.SelectedImage.Annotations[index] = an;
@@ -512,6 +499,9 @@ namespace Bio
         /// @return The value of the X property of the annotation.
         private void xBox_ValueChanged(object sender, EventArgs e)
         {
+            if (updatingFields)
+                return;
+            using var edit = BeginAnnotationEdit();
             if (anno == null)
                 return;
             anno.BoundingBox = new RectangleD(xBox.Value, anno.Y, anno.W, anno.H); 
@@ -526,6 +516,9 @@ namespace Bio
         /// @return The value of the Y coordinate of the annotation.
         private void yBox_ValueChanged(object sender, EventArgs e)
         {
+            if (updatingFields)
+                return;
+            using var edit = BeginAnnotationEdit();
             if (anno == null)
                 return;
             anno.BoundingBox = new RectangleD(anno.X, yBox.Value, anno.W, anno.H);
@@ -539,6 +532,9 @@ namespace Bio
         /// @return The value of the width of the annotation.
         private void wBox_ValueChanged(object sender, EventArgs e)
         {
+            if (updatingFields)
+                return;
+            using var edit = BeginAnnotationEdit();
             if (anno == null)
                 return;
             if(anno.type == ROI.Type.Rectangle || anno.type == ROI.Type.Ellipse)
@@ -553,6 +549,9 @@ namespace Bio
         /// @return The value of the hBox.Value property.
         private void hBox_ValueChanged(object sender, EventArgs e)
         {
+            if (updatingFields)
+                return;
+            using var edit = BeginAnnotationEdit();
             if (anno == null)
                 return;
             if (anno.type == ROI.Type.Rectangle || anno.type == ROI.Type.Ellipse)
@@ -581,6 +580,9 @@ namespace Bio
         /// @return The value of the Z coordinate of the annotation.
         private void zBox_ValueChanged(object sender, EventArgs e)
         {
+            if (updatingFields)
+                return;
+            using var edit = BeginAnnotationEdit();
             if (anno == null)
                 return;
             anno.coord.Z = (int)zBox.Value;
@@ -595,6 +597,9 @@ namespace Bio
         /// @return The value of the C coordinate of the annotation.
         private void cBox_ValueChanged(object sender, EventArgs e)
         {
+            if (updatingFields)
+                return;
+            using var edit = BeginAnnotationEdit();
             if (anno == null)
                 return;
             anno.coord.C = (int)cBox.Value;
@@ -609,9 +614,12 @@ namespace Bio
        /// @return The value of the annotation.
         private void tBox_ValueChanged(object sender, EventArgs e)
         {
+            if (updatingFields)
+                return;
+            using var edit = BeginAnnotationEdit();
             if (anno == null)
                 return;
-            anno.coord.T = (int)cBox.Value;
+            anno.coord.T = (int)tBox.Value;
             UpdateView();
         }
        /// When the value of the red color box changes, the red color value of the annotation is changed
@@ -623,6 +631,9 @@ namespace Bio
        /// @return The color of the annotation.
         private void rBox_ValueChanged(object sender, EventArgs e)
         {
+            if (updatingFields)
+                return;
+            using var edit = BeginAnnotationEdit();
             if (anno == null)
                 return;
             anno.strokeColor = Color.FromArgb((byte)rBox.Value, anno.strokeColor.G, anno.strokeColor.B);
@@ -637,6 +648,9 @@ namespace Bio
         /// @return The value of the slider.
         private void gBox_ValueChanged(object sender, EventArgs e)
         {
+            if (updatingFields)
+                return;
+            using var edit = BeginAnnotationEdit();
             if (anno == null)
                 return;
             anno.strokeColor = Color.FromArgb(anno.strokeColor.R, (byte)gBox.Value, anno.strokeColor.B);
@@ -651,6 +665,9 @@ namespace Bio
        /// @return The value of the slider is being returned.
         private void bBox_ValueChanged(object sender, EventArgs e)
         {
+            if (updatingFields)
+                return;
+            using var edit = BeginAnnotationEdit();
             if (anno == null)
                 return;
             anno.strokeColor = Color.FromArgb(anno.strokeColor.R, anno.strokeColor.G, (byte)bBox.Value);
@@ -665,6 +682,9 @@ namespace Bio
         /// @return The textbox is being returned.
         private void textBox_TextChanged(object sender, EventArgs e)
         {
+            if (updatingFields)
+                return;
+            using var edit = BeginAnnotationEdit();
             if (anno == null)
                 return;
             anno.Text = textBox.Text;
@@ -679,6 +699,9 @@ namespace Bio
         /// @return The idBox.Text is being returned.
         private void idBox_TextChanged(object sender, EventArgs e)
         {
+            if (updatingFields)
+                return;
+            using var edit = BeginAnnotationEdit();
             if (anno == null)
                 return;
             anno.id = idBox.Text;
@@ -707,6 +730,7 @@ namespace Bio
         /// @param EventArgs The event arguments.
         private void addButton_Click(object sender, EventArgs e)
         {
+            using var edit = AnnotationHistory.Begin(ImageView.SelectedImage, "add annotation");
             ImageView.SelectedImage.Annotations.Add(anno);
             UpdateView();
         }
@@ -743,6 +767,9 @@ namespace Bio
         /// @return The value of the pointXBox.Value is being returned.
         private void pointXBox_ValueChanged(object sender, EventArgs e)
         {
+            if (updatingFields)
+                return;
+            using var edit = BeginAnnotationEdit();
             if (anno == null)
                 return;
             if (anno.type == ROI.Type.Rectangle || anno.type == ROI.Type.Ellipse)
@@ -759,6 +786,9 @@ namespace Bio
         /// @return The value of the pointXBox.Value and pointYBox.Value
         private void pointYBox_ValueChanged(object sender, EventArgs e)
         {
+            if (updatingFields)
+                return;
+            using var edit = BeginAnnotationEdit();
             if (anno == null)
                 return;
             if (anno.type == ROI.Type.Rectangle || anno.type == ROI.Type.Ellipse)
@@ -774,9 +804,15 @@ namespace Bio
         {
             if (anno == null)
                 return;
-            PointD d = anno.GetPoint((int)pointBox.Value);
-            pointXBox.Value = (int)d.X;
-            pointYBox.Value = (int)d.Y;
+            bool previousUpdate = updatingFields;
+            updatingFields = true;
+            try
+            {
+                PointD d = anno.GetPoint((int)pointBox.Value);
+                pointXBox.Value = d.X;
+                pointYBox.Value = d.Y;
+            }
+            finally { updatingFields = previousUpdate; }
         }
         /// When the value of the pointBox changes, update the pointBox
         /// 
@@ -795,6 +831,9 @@ namespace Bio
         /// @return The value of the stroke width.
         private void strokeWBox_ValueChanged(object sender, EventArgs e)
         {
+            if (updatingFields)
+                return;
+            using var edit = BeginAnnotationEdit();
             if (anno == null)
                 return;
             anno.strokeWidth = (int)widthBox.Value;

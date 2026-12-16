@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../AnnotationHistory.cs" Link="AnnotationHistory.cs" />
+    <Compile Include="../ImageCommandHistory.cs" Link="ImageCommandHistory.cs" />
+    <Compile Include="../AnnotationHistoryUi.cs" Link="AnnotationHistoryUi.cs" />
+    <Compile Include="HistoryTests.csx" />
+    <Using Include="BioLib" />
+    <PackageReference Include="BioLib" Version="4.4.0" />
+    <PackageReference Include="SkiaSharp" Version="4.159.0" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Win32" Version="4.159.0" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.159.0" />
+    <PackageReference Include="SkiaSharp.NativeAssets.macOS" Version="4.159.0" />
+  </ItemGroup>
+</Project>

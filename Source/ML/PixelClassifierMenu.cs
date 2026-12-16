@@ -68,6 +68,7 @@ namespace BioGTK.ML
                         roi.roiName = Path.GetFileNameWithoutExtension(path);
                         roi.Text = roi.roiName;
                         roi.fillColor = roi.strokeColor = AForge.Color.FromArgb(50, 210, 115);
+                        using var edit = AnnotationHistory.Begin(image, "add classifier mask");
                         image.Annotations.Add(roi);
                         view.ShowMasks = true;
                         view.UpdateView();

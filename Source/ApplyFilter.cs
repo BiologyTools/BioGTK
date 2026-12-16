@@ -91,9 +91,10 @@ namespace BioGTK
         /// @param o The object that the event is being called on.
         /// @param ButtonPressEventArgs
         /// https://developer.gnome.org/gtk-sharp/stable/Gtk.ButtonPressEventArgs.html
-        private void InPlaceBut_ButtonPressEvent(object o, ButtonPressEventArgs args)
+        private async void InPlaceBut_ButtonPressEvent(object o, ButtonPressEventArgs args)
         {
-            Apply(true);
+            try { await Apply(true); }
+            catch (Exception error) { ImageCommandHistory.ReportError(error); return; }
             DefaultResponse = ResponseType.Ok;
             Destroy();
         }
@@ -103,9 +104,10 @@ namespace BioGTK
         /// @param o The object that the event is being called from.
         /// @param ButtonPressEventArgs
         /// https://developer.gnome.org/gtkmm-tutorial/stable/sec-events-button.html.en
-        private void ApplyBut_ButtonPressEvent(object o, ButtonPressEventArgs args)
+        private async void ApplyBut_ButtonPressEvent(object o, ButtonPressEventArgs args)
         {
-            Apply(false);
+            try { await Apply(false); }
+            catch (Exception error) { ImageCommandHistory.ReportError(error); return; }
             DefaultResponse = ResponseType.Ok;
             Destroy();
         }
@@ -289,40 +291,45 @@ namespace BioGTK
         /// 
         /// @param inPlace If true, the filter will be applied to the current image. If false, the
         /// filter will be applied to a new image.
-        private void Apply(bool inPlace)
+        private async Task Apply(bool inPlace)
         {
+            App.tools?.FinishAnnotationGesture();
+            var source = filt.type is Filt.Type.Base2 or Filt.Type.InPlace2 ? ImageB : ImageA;
+            bool crop = filt.type == Filt.Type.Transformation && filt.name == "Crop";
+            using var command = inPlace && !crop ? new ImageCommandHistory(source, filt.name) : null;
+            BioImage result = null;
             if (filt.type == Filt.Type.Base)
             {
-                ImageView.SelectedImage = Filters.Base(ImageA.ID, filt.name, inPlace);
+                result = Filters.Base(ImageA.ID, filt.name, inPlace);
             }
             if (filt.type == Filt.Type.Base2)
             {
-                ImageView.SelectedImage = Filters.Base2(ImageA.ID, ImageB.ID, filt.name, inPlace);
+                result = Filters.Base2(ImageA.ID, ImageB.ID, filt.name, inPlace);
             }
             else
             if (filt.type == Filt.Type.InPlace)
             {
-                ImageView.SelectedImage = Filters.InPlace(ImageA.ID, filt.name, inPlace);
+                result = Filters.InPlace(ImageA.ID, filt.name, inPlace);
             }
             else
             if (filt.type == Filt.Type.InPlace2)
             {
-                ImageView.SelectedImage = Filters.InPlace2(ImageA.ID, ImageB.ID, filt.name, inPlace);
+                result = Filters.InPlace2(ImageA.ID, ImageB.ID, filt.name, inPlace);
             }
             else
             if (filt.type == Filt.Type.InPlacePartial)
             {
-                ImageView.SelectedImage = Filters.InPlacePartial(ImageA.ID, filt.name, inPlace);
+                result = Filters.InPlacePartial(ImageA.ID, filt.name, inPlace);
             }
             else
             if (filt.type == Filt.Type.Resize)
             {
-                ImageView.SelectedImage = Filters.Resize(ImageA.ID, filt.name, inPlace, W, H);
+                result = Filters.Resize(ImageA.ID, filt.name, inPlace, W, H);
             }
             else
             if (filt.type == Filt.Type.Rotate)
             {
-                ImageView.SelectedImage = Filters.Rotate(ImageA.ID, filt.name, inPlace, Angle, Color.A, Color.R, Color.G, Color.B);
+                result = Filters.Rotate(ImageA.ID, filt.name, inPlace, Angle, Color.A, Color.R, Color.G, Color.B);
             }
             else
             if (filt.type == Filt.Type.Transformation)
@@ -330,19 +337,30 @@ namespace BioGTK
                 //We use the Crop function of Bio as AForge doesn't support croppping 16bit images.
                 if (filt.name == "Crop")
                 {
-                    App.tabsView.AddTab(Filters.Crop(ImageA.ID, Rectangle));
+                    result = Filters.Crop(ImageA.ID, Rectangle);
                 }
                 else
                 {
-                    ImageView.SelectedImage = Filters.Transformation(ImageA.ID, filt.name, inPlace, Angle);
+                    result = Filters.Transformation(ImageA.ID, filt.name, inPlace, Angle);
                 }
             }
             else
             if (filt.type == Filt.Type.Copy)
             {
-                ImageView.SelectedImage = Filters.Copy(ImageA.ID, filt.name, inPlace);
+                result = Filters.Copy(ImageA.ID, filt.name, inPlace);
             }
-            App.viewer.UpdateView();
+            if (result == null)
+                return;
+            if (ReferenceEquals(source, result))
+            {
+                command?.Complete();
+                ImageView.RefreshAnnotationHistory(source, pixelsChanged: true);
+            }
+            else
+            {
+                result.Annotations = result.Annotations.Select(AnnotationHistory.CopyAnnotation).ToList();
+                await App.tabsView.PresentCommandResultAsync(source, result, filt.name, preserveAnnotations: false);
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-﻿using AForge;
+using AForge;
 using Atk;
 using Gtk;
 using System;
@@ -198,7 +198,9 @@ namespace BioGTK
 
         private void ClearSliceBut_ButtonPressEvent(object o, ButtonPressEventArgs args)
         {
-            for (int i = 0; i < ImageView.SelectedImage.Annotations.Count; i++)
+            App.tools?.FinishAnnotationGesture();
+            using var edit = AnnotationHistory.Begin(ImageView.SelectedImage, "clear plane annotations");
+            for (int i = ImageView.SelectedImage.Annotations.Count - 1; i >= 0; i--)
             {
                 if (ImageView.SelectedImage.Annotations[i].coord == App.viewer.GetCoordinate())
                     ImageView.SelectedImage.Annotations.Remove(ImageView.SelectedImage.Annotations[i]);
@@ -216,6 +218,8 @@ namespace BioGTK
         }
         private void ClearButton_ButtonPressEvent(object o, ButtonPressEventArgs args)
         {
+            App.tools?.FinishAnnotationGesture();
+            using var edit = AnnotationHistory.Begin(ImageView.SelectedImage, "clear segmentation masks");
             List<ROI> masks = new List<ROI>();
             foreach (ROI item in ImageView.SelectedImage.Annotations)
             {
@@ -225,16 +229,8 @@ namespace BioGTK
             foreach (ROI mask in masks)
             {
                 ImageView.SelectedImage.Annotations.Remove(mask);
-                mask.Dispose();
             }
-            foreach(ROI mask in ImageView.selectedAnnotations)
-            {
-                if(mask.type == ROI.Type.Mask)
-                mask.Dispose();
-            }
-            ImageView.selectedAnnotations.Clear();
             Promotions.Clear();
-
         }
 
         private void AutoSAMMenu_ButtonPressEvent(object o, ButtonPressEventArgs args)
@@ -246,6 +242,8 @@ namespace BioGTK
 
         private void ToROIMenu_ButtonPressEvent(object o, ButtonPressEventArgs args)
         {
+            App.tools?.FinishAnnotationGesture();
+            using var edit = AnnotationHistory.Begin(ImageView.SelectedImage, "convert masks to annotations");
             List<ROI> rois = new List<ROI>();
             List<ROI> roiss = new List<ROI>();
             rois.AddRange(ImageView.SelectedImage.AnnotationsR);
@@ -490,6 +488,8 @@ namespace BioGTK
         /// rows in the mask array.
         void ShowMask(ROI prompt, float[] mask, int width, int height)
         {
+            App.tools?.FinishAnnotationGesture();
+            using var edit = AnnotationHistory.Begin(ImageView.SelectedImage, "accept segmentation mask");
             ROI an = ROI.CreateMask(App.viewer.GetCoordinate(),mask,width,height,
                 new PointD(ImageView.SelectedImage.StageSizeX,ImageView.SelectedImage.StageSizeY),ImageView.SelectedImage.PhysicalSizeX,ImageView.SelectedImage.PhysicalSizeY);
             byte r = (byte)rng.Next(0, 255);

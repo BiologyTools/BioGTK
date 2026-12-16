@@ -468,7 +468,7 @@
   </ItemGroup>
 
   <ItemGroup>
-	  <PackageReference Include="BioFormats.NET6" Version="9.0.0-rc2">
+	  <PackageReference Include="BioFormats.NET6" Version="9.0.0">
 		  <Aliases>BioFormats</Aliases>
 	  </PackageReference>
 	  <PackageReference Include="BioLib" Version="4.4.0" />
@@ -488,14 +488,14 @@
     <PackageReference Include="OpenTK.Windowing.Common" Version="4.9.4" />
     <PackageReference Include="OpenTK.Windowing.Desktop" Version="4.9.4" />
     <PackageReference Include="ScottPlot" Version="5.1.59" />
-    <PackageReference Include="Automation.NET" Version="0.1.1" />
-    <PackageReference Include="SkiaSharp" Version="4.157.0" />
-    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.157.0" />
-    <PackageReference Include="SkiaSharp.NativeAssets.macOS" Version="4.157.0" />
-    <PackageReference Include="SkiaSharp.NativeAssets.Win32" Version="4.157.0" />
-    <PackageReference Include="SkiaSharp.Views.Gtk3" Version="4.157.0" />
+    <PackageReference Include="Automation.NET" Version="0.1.2" />
+    <PackageReference Include="SkiaSharp" Version="4.159.0" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.159.0" />
+    <PackageReference Include="SkiaSharp.NativeAssets.macOS" Version="4.159.0" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Win32" Version="4.159.0" />
+    <PackageReference Include="SkiaSharp.Views.Gtk3" Version="4.159.0" />
     <PackageReference Include="TorchSharp-cpu" Version="0.107.0" />
-    <PackageReference Include="YamlDotNet" Version="18.1.0" />  
+    <PackageReference Include="YamlDotNet" Version="18.1.1" />  
   </ItemGroup>
 
   <ItemGroup>

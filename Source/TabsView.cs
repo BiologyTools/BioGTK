@@ -65,6 +65,27 @@ namespace BioGTK
         {
             return viewers.Count;
         }
+        internal void RefreshDirtyLabels()
+        {
+            for (int i = 0; i < Math.Min(viewers.Count, tabsView.NPages); i++)
+                if (tabsView.GetTabLabel(tabsView.GetNthPage(i)) is Label label)
+                    label.Text = string.Join(", ", viewers[i].Images.Select(WorkspaceRecovery.Decorate));
+        }
+        internal async Task<BioImage> OpenWorkspaceImageAsync(string source, int series, ImageView? group = null)
+        {
+            var image = await BioImage.OpenFile(source, series, false, false, false, 0, 0, 800, 600).ConfigureAwait(false)
+                ?? throw new IOException("The image reader returned no image.");
+            try
+            {
+                await InvokeOnGtkThreadAsync(() =>
+                {
+                    if (group == null) AddTab(image, source, retryOnGtkThread: false);
+                    else { Images.AddImage(image); group.AddImage(image); }
+                }).ConfigureAwait(false);
+                return image;
+            }
+            catch { image.Dispose(); throw; }
+        }
         public void RemoveViewer(ImageView v)
         {
             viewers.Remove(v);
@@ -642,6 +663,9 @@ namespace BioGTK
             _builder = builder;
             App.tabsView = this;
             builder.Autoconnect(this);
+            AnnotationHistoryUi.AddMenu(MainMenu);
+            WorkspaceRecovery.AddMenu(MainMenu, this);
+            KeyPressEvent += (_, args) => AnnotationHistoryUi.HandleShortcut(this, args);
             InitializeOpenRecentMenu();
             filteredMenu.Active = true;
             SetupHandlers();
@@ -787,6 +811,8 @@ namespace BioGTK
         private async Task RunCommandMenuItemAsync(MenuItem m)
         {
             BioImage sourceImage = ImageView.SelectedImage;
+            App.tools?.FinishAnnotationGesture();
+            using var commandLock = AnnotationHistory.For(sourceImage).LockCommand();
             BioImage bm;
             string command = "run(\"" + m.Label + "\");";
             if (ImageView.SelectedImage.isPyramidal)
@@ -838,17 +864,17 @@ namespace BioGTK
                     }
                 }
                 Console.WriteLine($"[TabsView.CommandMenuItem] pyramidal result={(bm == null ? "null" : bm.ID)}");
-                await PresentCommandResultAsync(sourceImage, bm);
+                await PresentCommandResultAsync(sourceImage, bm, m.Label);
                 return;
             }
             bm = await ImageJCommands.RunAsync(sourceImage, command, BioConsole.headless, BioConsole.onTab,
                 BioConsole.useBioformats, BioConsole.resultInNewTab);
             Console.WriteLine($"[TabsView.CommandMenuItem] stack result={(bm == null ? "null" : bm.ID)}");
             AddToRecent(m.Label);
-            await PresentCommandResultAsync(sourceImage, bm);
+            await PresentCommandResultAsync(sourceImage, bm, m.Label);
         }
 
-        internal async Task PresentCommandResultAsync(BioImage sourceImage, BioImage resultImage)
+        internal async Task PresentCommandResultAsync(BioImage sourceImage, BioImage resultImage, string description = "ImageJ command", bool preserveAnnotations = true)
         {
             if (resultImage == null)
                 throw new InvalidOperationException("ImageJ completed without producing an image result.");
@@ -863,11 +889,66 @@ namespace BioGTK
             await labels.ConfigureAwait(false);
             await InvokeOnGtkThreadAsync(() =>
             {
-                PreserveSourceAnnotations(sourceImage, resultImage,
-                    labelOverlays: viewer?.GetZarrLabelOverlaysForImage(sourceImage));
+                if (preserveAnnotations)
+                    PreserveSourceAnnotations(sourceImage, resultImage,
+                        labelOverlays: viewer?.GetZarrLabelOverlaysForImage(sourceImage));
                 AddTab(resultImage);
+                var resultViewer = viewers.FirstOrDefault(candidate => candidate.Images.Contains(resultImage));
+                if (viewer != null && viewers.Contains(viewer) && viewer.Images.Contains(sourceImage) &&
+                    resultViewer != null && !ReferenceEquals(sourceImage, resultImage))
+                {
+                    AnnotationHistory.RecordCommand(sourceImage, resultImage,
+                        new CommandResultEdit(this, viewer, resultViewer, sourceImage, resultImage, description));
+                    PresentViewer(resultViewer);
+                }
                 Present();
             }).ConfigureAwait(false);
+        }
+
+        private sealed class CommandResultEdit(TabsView tabs, ImageView sourceViewer, ImageView resultViewer,
+            BioImage source, BioImage result, string description) : AnnotationHistory.IEdit
+        {
+            private bool attached = true;
+            IReadOnlyList<BioImage> AnnotationHistory.IEdit.Images => [result];
+            public DocumentChange ChangeKind => DocumentChange.All;
+            public string Description => description;
+            public bool Undo()
+            {
+                int index = tabs.viewers.IndexOf(resultViewer);
+                if (index < 0 || !tabs.viewers.Contains(sourceViewer) || !sourceViewer.Images.Contains(source))
+                    return false;
+                tabs.RemoveViewer(resultViewer);
+                tabs.tabsView.RemovePage(index);
+                resultViewer.Hide();
+                Images.images.Remove(result);
+                attached = false;
+                tabs.PresentViewer(sourceViewer);
+                sourceViewer.GoToImage(sourceViewer.Images.IndexOf(source));
+                App.nodeView?.UpdateItems();
+                return true;
+            }
+            public bool Redo()
+            {
+                if (!tabs.viewers.Contains(sourceViewer) || !sourceViewer.Images.Contains(source))
+                    return false;
+                tabs.AddViewer(resultViewer);
+                Images.AddImage(result);
+                tabs.tabsView.AppendPage(new Label(result.SourceFile), new Label(result.Filename));
+                attached = true;
+                resultViewer.ShowAll();
+                tabs.tabsView.ShowAll();
+                tabs.PresentViewer(resultViewer);
+                resultViewer.GoToImage(resultViewer.SelectedIndex);
+                App.nodeView?.UpdateItems();
+                return true;
+            }
+            public void Dispose()
+            {
+                if (attached)
+                    return;
+                resultViewer.ReleaseCommandViewer();
+                result.Dispose();
+            }
         }
         private static void PreserveSourceAnnotations(BioImage source, BioImage target, bool preserveAnnotationPixels = false,
             IEnumerable<ROI>? labelOverlays = null)
@@ -1194,7 +1275,7 @@ namespace BioGTK
             if(ImageView.SelectedImage==null) return;
             MenuItem m = (MenuItem)o;
             RotateFlipType r = Enum.Parse<RotateFlipType>(m.Label);
-            ImageView.SelectedImage.RotateFlip(r);
+            ImageCommandHistory.Run(ImageView.SelectedImage, m.Label, () => ImageView.SelectedImage.RotateFlip(r));
             App.viewer.UpdateImage();
             App.viewer.UpdateView();
         }
@@ -1563,6 +1644,8 @@ namespace BioGTK
             filechooser.SelectMultiple = true;
             if (filechooser.Run() != (int)ResponseType.Accept)
                 return;
+            App.tools?.FinishAnnotationGesture();
+            using var edit = AnnotationHistory.Begin(ImageView.SelectedImage, "import annotations");
             string[] sts = filechooser.Filenames;
             Napari.Initialize(ImageView.SelectedImage.PhysicalSizeX, ImageView.SelectedImage.PhysicalSizeY,ImageView.SelectedImage.SizeT > 1);
             foreach (var f in filechooser.Filenames)
@@ -1602,6 +1685,8 @@ namespace BioGTK
             filechooser.SelectMultiple = true;
             if (filechooser.Run() != (int)ResponseType.Accept)
                 return;
+            App.tools?.FinishAnnotationGesture();
+            using var edit = AnnotationHistory.Begin(ImageView.SelectedImage, "import annotations");
             Napari.Initialize(ImageView.SelectedImage.PhysicalSizeX, ImageView.SelectedImage.PhysicalSizeY, ImageView.SelectedImage.SizeT > 1);
             foreach (var f in filechooser.Filenames)
             {
@@ -1742,19 +1827,10 @@ namespace BioGTK
             BioLib.Recorder.Record("App.Rename(" + Q(ti.Text) + ");");
         }
 
-        private void TabsView_DeleteEvent(object o, DeleteEventArgs args)
+        private async void TabsView_DeleteEvent(object o, DeleteEventArgs args)
         {
-            foreach (var v in viewers.ToArray())
-            {
-                foreach (var b in v.Images) 
-                {
-                    TrySaveZarrROIs(b);
-                    Images.RemoveImage(b);
-                }
-                v.Close();
-            }
             args.RetVal = true;
-            Hide();
+            await WorkspaceRecovery.CloseTabsAsync(this);
         }
 
         private async void ExtractRegionMenu_ButtonPressEvent(object o, ButtonPressEventArgs args)
@@ -1785,12 +1861,12 @@ namespace BioGTK
 
         private void ToShortMenu_ButtonPressEvent(object o, ButtonPressEventArgs args)
         {
-            ImageView.SelectedImage.ToShort();
+            ImageCommandHistory.Run(ImageView.SelectedImage, "convert to signed 16-bit", () => ImageView.SelectedImage.ToShort());
         }
 
         private void ToFloatMenu_ButtonPressEvent(object o, ButtonPressEventArgs args)
         {
-            ImageView.SelectedImage.ToFloat();
+            ImageCommandHistory.Run(ImageView.SelectedImage, "convert to floating point", () => ImageView.SelectedImage.ToFloat());
         }
 
         private void UpdateMenu_ButtonPressEvent(object o, ButtonPressEventArgs args)
@@ -1831,6 +1907,8 @@ namespace BioGTK
             filechooser.SelectMultiple = true;
             if (filechooser.Run() != (int)ResponseType.Accept)
                 return;
+            App.tools?.FinishAnnotationGesture();
+            using var edit = AnnotationHistory.Begin(ImageView.SelectedImage, "import annotations");
             foreach (string item in filechooser.Filenames)
             {
                 ROI[] rois = QuPath.ReadROI(item,ImageView.SelectedImage);
@@ -1870,21 +1948,9 @@ namespace BioGTK
             BioLib.Recorder.Record("App.viewer.Images.Count;");
         }
 
-        private void TabClose_ButtonPressEvent(object o, ButtonPressEventArgs args)
+        private async void TabClose_ButtonPressEvent(object o, ButtonPressEventArgs args)
         {
-            if (App.viewer == null) return;
-            ImageView v = App.viewer;
-            foreach (BioImage item in v.Images)
-            {
-                TrySaveZarrROIs(item);
-                Images.RemoveImage(item);
-                RemoveTab(item.Filename);
-                item.Dispose();
-            }
-            RemoveViewer(v);
-            v.Hide();
-            v.Destroy();
-            BioLib.Recorder.Record("App.viewer.Images.Count;");
+            if (App.viewer != null) await WorkspaceRecovery.CloseViewerAsync(App.viewer);
         }
 
         private void RunSAMMenu_ButtonPressEvent(object o, ButtonPressEventArgs args)
@@ -1984,6 +2050,8 @@ namespace BioGTK
             filechooser.SelectMultiple = true;
             if (filechooser.Run() != (int)ResponseType.Accept)
                 return;
+            App.tools?.FinishAnnotationGesture();
+            using var edit = AnnotationHistory.Begin(ImageView.SelectedImage, "import annotations");
             foreach (string item in filechooser.Filenames)
             {
                 ROI roi = Fiji.RoiDecoder.open(item, ImageView.SelectedImage.PhysicalSizeX, ImageView.SelectedImage.PhysicalSizeY, ImageView.SelectedImage.Volume.Location.X, ImageView.SelectedImage.Volume.Location.Y);
@@ -2047,6 +2115,8 @@ namespace BioGTK
             if (viewer.Images.Count == 0)
                 return;
 
+            if (!ReferenceEquals(App.viewer, viewer))
+                App.tools?.ResetAnnotationGesture();
             App.tabsView = this;
             App.viewer = viewer;
             viewer.Present();
@@ -2141,6 +2211,8 @@ namespace BioGTK
                 BioLib.Recorder.Record("AddTab(" + (im?.file ?? string.Empty) + ", " + Q(sourcePath ?? string.Empty) + ");");
                 GLib.Timeout.Add(16, () =>
                 {
+                    if (!viewers.Contains(v))
+                        return false;
                     if (v.View == null || !v.View.IsRealized || v.View.AllocatedWidth <= 1 || v.View.AllocatedHeight <= 1)
                         return true;
 
@@ -2728,8 +2800,15 @@ namespace BioGTK
             if (filechooser.Run() != (int)ResponseType.Accept)
                 return;
             filechooser.Hide();
+            BioImage[] savedImages = [ImageView.SelectedImage];
+            var revisions = savedImages.Select(DocumentChanges.Current).ToArray();
             StartProgress("Save Selected Tiff","Saving");
             await BioImage.SaveAsync(filechooser.Filename, ImageView.SelectedImage.Filename, 0, false);
+            await InvokeOnGtkThreadAsync(() =>
+            {
+                for (int i = 0; i < savedImages.Length; i++)
+                    WorkspaceRecovery.MarkSaved(savedImages[i], revisions[i], filechooser.Filename, series: i);
+            });
             StopProgress();
         }
         /// This function saves the selected image in the OME-TIFF format
@@ -2765,11 +2844,13 @@ namespace BioGTK
                 await SaveOmeImagesAsync(viewer, viewer.Images.ToArray(), chooser.Filename, true);
         }
 
-        private async Task SaveOmeImagesAsync(ImageView? viewer, BioImage[] sources, string destination, bool savePlanes)
+        internal async Task<bool> SaveOmeImagesAsync(ImageView? viewer, BioImage[] sources, string destination, bool savePlanes)
         {
             if (sources.Length == 0)
-                return;
+                return false;
 
+            var revisions = sources.Select(DocumentChanges.Current).ToArray();
+            bool succeeded = false;
             using var cancellation = new CancellationTokenSource();
             var token = cancellation.Token;
             var cancellationLock = new object();
@@ -2803,6 +2884,12 @@ namespace BioGTK
                 }
 
                 await Task.Run(() => WriteOmeExport(exportImages, destination, savePlanes, token), token).ConfigureAwait(false);
+                await InvokeOnGtkThreadAsync(() =>
+                {
+                    for (int i = 0; i < sources.Length; i++)
+                        WorkspaceRecovery.MarkSaved(sources[i], revisions[i], destination, series: i);
+                }).ConfigureAwait(false);
+                succeeded = true;
             }
             catch (OperationCanceledException)
             {
@@ -2825,6 +2912,8 @@ namespace BioGTK
                     }).ConfigureAwait(false);
                 }
             }
+
+            return succeeded;
 
             void RequestCancel()
             {
@@ -2857,8 +2946,15 @@ namespace BioGTK
             if (filechooser.Run() != (int)ResponseType.Accept)
                 return;
             filechooser.Hide();
+            BioImage[] savedImages = App.viewer.Images.ToArray();
+            var revisions = savedImages.Select(DocumentChanges.Current).ToArray();
             StartProgress("Save Selected Tiff", "Saving");
-            await BioImage.SaveSeriesAsync(App.viewer.Images.ToArray(), filechooser.Filename, false);     
+            await BioImage.SaveSeriesAsync(App.viewer.Images.ToArray(), filechooser.Filename, false);
+            await InvokeOnGtkThreadAsync(() =>
+            {
+                for (int i = 0; i < savedImages.Length; i++)
+                    WorkspaceRecovery.MarkSaved(savedImages[i], revisions[i], filechooser.Filename, series: i);
+            });     
             StopProgress();
         }
         /// This function is called when the user clicks the "Save Series" menu item
@@ -2871,8 +2967,15 @@ namespace BioGTK
             if (filechooser.Run() != (int)ResponseType.Accept)
                 return;
             filechooser.Hide();
+            BioImage[] savedImages = App.viewer.Images.ToArray();
+            var revisions = savedImages.Select(DocumentChanges.Current).ToArray();
             StartProgress("Save Selected Tiff", "Saving");
             await BioImage.SaveSeriesAsync(App.viewer.Images.ToArray(), filechooser.Filename, true);
+            await InvokeOnGtkThreadAsync(() =>
+            {
+                for (int i = 0; i < savedImages.Length; i++)
+                    WorkspaceRecovery.MarkSaved(savedImages[i], revisions[i], filechooser.Filename, series: i);
+            });
             StopProgress();
         }
         /// This function is called when the user clicks the "Images to Stack" button
@@ -2961,6 +3064,8 @@ namespace BioGTK
             filechooser.SelectMultiple = true;
             if (filechooser.Run() != (int)ResponseType.Ok)
                 return;
+            App.tools?.FinishAnnotationGesture();
+            using var edit = AnnotationHistory.Begin(ImageView.SelectedImage, "import annotations");
             string[] sts = filechooser.Filenames;
             foreach (string item in filechooser.Filenames)
             {
@@ -3033,12 +3138,13 @@ namespace BioGTK
         /// @param EventArgs The EventArgs class is the base class for classes that contain event data.
         protected void switchRedBlueMenuClick(object sender, EventArgs a)
         {
-            foreach (AForge.Bitmap bf in ImageView.SelectedImage.Buffers)
+            ImageCommandHistory.Run(ImageView.SelectedImage, "switch red and blue", () =>
             {
-                bf.SwitchRedBlue();
-            }
-            App.viewer.UpdateImage();
-            App.viewer.UpdateView();
+                foreach (AForge.Bitmap bf in ImageView.SelectedImage.Buffers)
+                {
+                    bf.SwitchRedBlue();
+                }
+            });
         }
 
         /// This function is called when the user clicks on the stack tool menu item
@@ -3058,7 +3164,7 @@ namespace BioGTK
         /// @param EventArgs This is the event arguments that are passed to the event handler.
         protected void to8BitMenuClick(object sender, EventArgs a)
         {
-            ImageView.SelectedImage.To8Bit();
+            ImageCommandHistory.Run(ImageView.SelectedImage, "convert to 8-bit", () => ImageView.SelectedImage.To8Bit());
         }
         /// This function converts the selected image to 16 bit
         /// 
@@ -3066,7 +3172,7 @@ namespace BioGTK
         /// @param EventArgs This is the event arguments that are passed to the event handler.
         protected void to16BitMenuClick(object sender, EventArgs a)
         {
-            ImageView.SelectedImage.To16Bit();
+            ImageCommandHistory.Run(ImageView.SelectedImage, "convert to 16-bit", () => ImageView.SelectedImage.To16Bit());
         }
         /// This function converts the selected image to 24 bit
         /// 
@@ -3074,7 +3180,7 @@ namespace BioGTK
         /// @param EventArgs This is the event arguments that are passed to the event handler.
         protected void to24BitMenuClick(object sender, EventArgs a)
         {
-            ImageView.SelectedImage.To24Bit();
+            ImageCommandHistory.Run(ImageView.SelectedImage, "convert to 24-bit", () => ImageView.SelectedImage.To24Bit());
         }
         /// It converts the selected image to 32 bit
         /// 
@@ -3082,7 +3188,7 @@ namespace BioGTK
         /// @param EventArgs This is the event arguments that are passed to the event handler.
         protected void to32BitMenuClick(object sender, EventArgs a)
         {
-            ImageView.SelectedImage.To32Bit();
+            ImageCommandHistory.Run(ImageView.SelectedImage, "convert to 32-bit", () => ImageView.SelectedImage.To32Bit());
         }
         /// This function converts the selected image to 48 bit
         /// 
@@ -3090,7 +3196,7 @@ namespace BioGTK
         /// @param EventArgs This is the event arguments that are passed to the event handler.
         protected void to48BitMenuClick(object sender, EventArgs a)
         {
-            ImageView.SelectedImage.To48Bit();
+            ImageCommandHistory.Run(ImageView.SelectedImage, "convert to 48-bit", () => ImageView.SelectedImage.To48Bit());
         }
 
         /// It shows the filters menu.

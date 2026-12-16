@@ -27,11 +27,14 @@ namespace BioGTK
         internal static async Task RunFromToolAsync(BioImage image, string macro, bool headless,
             bool onTab, bool useBioformats, bool newTab)
         {
-            bool presentResult = UsesExternalImageJ(image);
+            if (image == null)
+                return;
+            App.tools?.FinishAnnotationGesture();
+            using var commandLock = AnnotationHistory.For(image).LockCommand();
             try
             {
                 BioImage result = await RunAsync(image, macro, headless, onTab, useBioformats, newTab);
-                if (presentResult && App.tabsView != null)
+                if (App.tabsView != null)
                     await App.tabsView.PresentCommandResultAsync(image, result);
             }
             catch (Exception ex)

@@ -1,4 +1,4 @@
-﻿using AForge;
+using AForge;
 using BioGTK;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
@@ -338,6 +338,8 @@ namespace BioGTK
 
         public static void RemoveDuplicates(bool removeDistance, float distance, bool removeLarge, float largeArea)
         {
+            App.tools?.FinishAnnotationGesture();
+            using var edit = AnnotationHistory.Begin(ImageView.SelectedImage, "remove duplicate annotations");
             // Track duplicates to remove
             HashSet<ROI> dups = new HashSet<ROI>();
 
@@ -432,6 +434,8 @@ namespace BioGTK
 
         internal static void Run(float minArea, float maxArea, float stability, float prediction, int layers, int points, SAM model)
         {
+            App.tools?.FinishAnnotationGesture();
+            using var edit = AnnotationHistory.Begin(ImageView.SelectedImage, "add segmentation masks");
             if (points <= 0)
                 return;
             AutoSAM asm = new AutoSAM(points, 64, prediction, stability, 1, 0.7f, layers, 0.7f, 0.3413333f, 1, null, 0, "binary_mask", model);

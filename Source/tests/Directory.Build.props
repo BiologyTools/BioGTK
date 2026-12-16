@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <UseArtifactsOutput>true</UseArtifactsOutput>
+    <ArtifactsPath>$([System.IO.Path]::GetTempPath())BioGTK-history-tests</ArtifactsPath>
+  </PropertyGroup>
+</Project>

@@ -44,6 +44,14 @@ A .NET application & library for editing & annotating various microscopy image f
 - [ONNX-SAM2-Segment-Anything](https://github.com/ibaiGorordo/ONNX-SAM2-Segment-Anything) (Optional) [MIT](https://github.com/ibaiGorordo/ONNX-SAM2-Segment-Anything/blob/main/LICENSE)
 - [OpenSlideGTK](https://github.com/BiologyTools/OpenSlideSharp) (Optional) [MIT](https://github.com/BiologyTools/OpenSlideSharp/blob/master/LICENSE)
 
+## Undo and redo
+
+Use **Edit → Undo / Redo**, or the image and ROI Manager context menus. Undo is **Ctrl+Z** and Redo is **Ctrl+Shift+Z** or **Ctrl+Y**; on macOS use **Command+Z** and **Command+Shift+Z**. Text fields keep their own editing shortcuts.
+
+History covers annotation drawing, moving, resizing, properties, deletion, paste, imports, segmentation, pixel painting, ImageJ command results, filters, rotation, and bit-depth conversions. Each drag or bulk edit is one step. Command results share their source image's history: Undo removes the result from the workspace, and Redo restores the saved result without executing the command again.
+
+History lasts for the current session, with up to 50 steps. Pixel snapshots use temporary files, with older steps removed above a 1 GiB history budget (the newest step is retained). Closing an image clears its associated history. Saving/exporting files, arbitrary C# scripts, and external applications' side effects are not undone.
+
 ## Scripting
 -  Save scripts into "StartupPath/Scripts" with ".cs" ending.
 -  Open script editor and recorder from menu.

@@ -29,8 +29,82 @@ namespace BioGTK
         /// <summary> Used to load in the glade file resource as a window. </summary>
         private Builder _builder;
         private static readonly HashSet<ImageView> openViewers = new HashSet<ImageView>(ReferenceEqualityComparer.Instance);
+        internal static void RefreshAnnotationHistory(BioImage image, bool pixelsChanged = false)
+        {
+            var active = App.viewer;
+            try
+            {
+                foreach (var viewer in openViewers)
+                {
+                    if (!viewer.Images.Contains(image))
+                        continue;
+                    App.viewer = viewer;
+                    string key = GetOverlayKey(image);
+                    if (viewer.zarrLabelOverlays.ContainsKey(key))
+                        viewer.zarrLabelOverlays[key] = image.Annotations.Where(IsZarrLabelRoi).ToList();
+                    if (pixelsChanged)
+                    {
+                        viewer.UpdateGUI();
+                        image.InvalidateTileCache();
+                        viewer.sKSlideRenderer?.ClearCache();
+                    }
+                    viewer.UpdateView();
+                    viewer.UpdateStatus();
+                }
+            }
+            finally { App.viewer = active; }
+        }
+
+        internal void ReleaseCommandViewer()
+        {
+            CleanupViewerResources();
+            Images.Clear();
+            Destroy();
+        }
         public List<BioImage> Images = new List<BioImage>();
         internal TabsView OwnerTabs { get; set; }
+        internal WorkspaceView CaptureWorkspaceView(BioImage image) => new(image.Coordinate.Z, image.Coordinate.C,
+            image.Coordinate.T, origin.X, origin.Y, scale.Width, scale.Height,
+            image.PyramidalOrigin.X, image.PyramidalOrigin.Y, image.Resolution, (int)Mode,
+            ShowMasks, showRROIs, showGROIs, showBROIs, (int[])image.rgbChannels.Clone(),
+            image.Channels.Select(c => new WorkspaceChannel(c.range.Select(r => r.Min).ToArray(), c.range.Select(r => r.Max).ToArray())).ToArray());
+
+        internal void RestoreWorkspaceView(BioImage image, WorkspaceView state)
+        {
+            // Wait until the initial fit-to-window pass has a usable viewport.
+            GLib.Timeout.Add(30, () =>
+            {
+                if (_destroyRequested || !Images.Contains(image)) return false;
+                if (View == null || !View.IsRealized || View.AllocatedWidth <= 1 || View.AllocatedHeight <= 1) return true;
+                App.viewer = this;
+                GoToImage(Images.IndexOf(image));
+                RestoreWorkspaceData(image, state);
+                if (double.IsFinite(state.OriginX) && double.IsFinite(state.OriginY)) origin = new PointD(state.OriginX, state.OriginY);
+                if (state.ScaleX > 0 && state.ScaleY > 0 && double.IsFinite(state.ScaleX) && double.IsFinite(state.ScaleY))
+                    scale = new SizeF((float)Math.Clamp(state.ScaleX, MinimumStackScale, MaximumStackScale),
+                        (float)Math.Clamp(state.ScaleY, MinimumStackScale, MaximumStackScale));
+                if (state.Resolution > 0 && double.IsFinite(state.Resolution)) image.Resolution = state.Resolution;
+                if (double.IsFinite(state.PyramidX) && double.IsFinite(state.PyramidY)) image.PyramidalOrigin = new PointD(state.PyramidX, state.PyramidY);
+                ShowMasks = state.Masks;
+                showRROIs = state.Red; showGROIs = state.Green; showBROIs = state.Blue;
+                if (Enum.IsDefined(typeof(ViewMode), state.Mode)) Mode = (ViewMode)state.Mode;
+                UpdateGUI();
+                UpdateView();
+                return false;
+            });
+        }
+        internal static void RestoreWorkspaceData(BioImage image, WorkspaceView state)
+        {
+            image.Coordinate = new ZCT(Math.Clamp(state.Z, 0, Math.Max(0, image.SizeZ - 1)),
+                Math.Clamp(state.C, 0, Math.Max(0, image.SizeC - 1)), Math.Clamp(state.T, 0, Math.Max(0, image.SizeT - 1)));
+            if (state.Rgb is { Length: 3 }) image.rgbChannels = state.Rgb.Select(c => Math.Clamp(c, 0, Math.Max(0, image.SizeC - 1))).ToArray();
+            for (int c = 0; c < Math.Min(image.Channels.Count, state.Channels?.Length ?? 0); c++)
+            {
+                var saved = state.Channels![c];
+                for (int r = 0; r < Math.Min(image.Channels[c].range.Length, Math.Min(saved.Min.Length, saved.Max.Length)); r++)
+                    if (saved.Min[r] <= saved.Max[r]) image.Channels[c].range[r] = new IntRange(saved.Min[r], saved.Max[r]);
+            }
+        }
         private bool _updatingCoordinate = false;
         private bool _maximizeOnFirstShow;
         //public List<SKImage> SKImages = new List<SKImage>();
@@ -246,6 +320,7 @@ namespace BioGTK
         public void AddImage(BioImage im)
         {
             Images.Add(im);
+            WorkspaceRecovery.Register(im);
             selectedIndex = Images.Count - 1;
 
             Initialize();
@@ -673,6 +748,7 @@ namespace BioGTK
             v.Title = bm.Filename;
             lock (openViewers)
                 openViewers.Add(v);
+            WorkspaceRecovery.Register(bm);
 
             return v;
         }
@@ -2482,6 +2558,7 @@ namespace BioGTK
             hScroll.ValueChanged += HScroll_ValueChanged;
             View.CanFocus = true;
             this.KeyPressEvent += ImageView_KeyPressEvent;
+            AnnotationHistoryUi.AddItems(contextMenu);
             this.KeyReleaseEvent += ImageView_KeyUpEvent;
             this.Destroyed += ImageView_Destroyed;
             this.DeleteEvent += ImageView_DeleteEvent;
@@ -2674,7 +2751,10 @@ namespace BioGTK
             if (Images.Count == 0)
                 return;
             if (!ReferenceEquals(App.viewer, this))
+            {
+                App.tools?.ResetAnnotationGesture();
                 App.viewer?.StopTimePlayback();
+            }
             App.viewer = this;
             if (OwnerTabs != null)
                 App.tabsView = OwnerTabs;
@@ -2704,6 +2784,7 @@ namespace BioGTK
             CleanupViewerResources();
             foreach (var item in this.Images.ToArray())
             {
+                AnnotationHistory.For(item).Clear();
                 BioLib.Images.images.Remove(item);
                 tabs.RemoveTab(item.Filename);
                 item.Dispose();
@@ -3098,41 +3179,44 @@ namespace BioGTK
         /// @param ButtonPressEventArgs 
         private void Fill_ButtonPressEvent(object o, ButtonPressEventArgs args)
         {
-            Bio.Graphics.Graphics g = Bio.Graphics.Graphics.FromImage(SelectedBuffer);
-            List<ROI> rois = new List<ROI>();
-            rois.AddRange(SelectedImage.AnnotationsR);
-            rois.AddRange(SelectedImage.AnnotationsG);
-            rois.AddRange(SelectedImage.AnnotationsB);
-            foreach (ROI item in rois)
+            ImageCommandHistory.Run(SelectedImage, "fill annotations into pixels", () =>
             {
-                Bio.Graphics.Pen p = new Bio.Graphics.Pen(Tools.DrawColor, (int)Tools.StrokeWidth, SelectedBuffer.BitsPerPixel);
-                if (item.Selected)
+                Bio.Graphics.Graphics g = Bio.Graphics.Graphics.FromImage(SelectedBuffer);
+                List<ROI> rois = new List<ROI>();
+                rois.AddRange(SelectedImage.AnnotationsR);
+                rois.AddRange(SelectedImage.AnnotationsG);
+                rois.AddRange(SelectedImage.AnnotationsB);
+                foreach (ROI item in rois)
                 {
-                    if (item.type == ROI.Type.Line)
+                    Bio.Graphics.Pen p = new Bio.Graphics.Pen(Tools.DrawColor, (int)Tools.StrokeWidth, SelectedBuffer.BitsPerPixel);
+                    if (item.Selected)
                     {
-                        PointD pf = SelectedImage.ToImageSpace(item.GetPoint(0));
-                        PointD pf2 = SelectedImage.ToImageSpace(item.GetPoint(1));
-                        g.DrawLine((int)pf.X, (int)pf.Y, (int)pf2.X, (int)pf2.Y);
-                    }
-                    else
-                    if (item.type == ROI.Type.Rectangle)
-                    {
-                        g.FillRectangle(SelectedImage.ToImageSpace(item.BoundingBox), p.color);
-                    }
-                    else
-                    if (item.type == ROI.Type.Ellipse)
-                    {
-                        g.FillEllipse(SelectedImage.ToImageSpace(item.BoundingBox), p.color);
-                    }
-                    else
-                    if (item.type == ROI.Type.Freeform || item.type == ROI.Type.Polygon || item.type == ROI.Type.Polyline)
-                    {
-                        g.FillPolygon(SelectedImage.ToImageSpace(item.GetPointsF()), SelectedImage.ToImageSpace(item.BoundingBox), p.color);
+                        if (item.type == ROI.Type.Line)
+                        {
+                            PointD pf = SelectedImage.ToImageSpace(item.GetPoint(0));
+                            PointD pf2 = SelectedImage.ToImageSpace(item.GetPoint(1));
+                            g.DrawLine((int)pf.X, (int)pf.Y, (int)pf2.X, (int)pf2.Y);
+                        }
+                        else
+                        if (item.type == ROI.Type.Rectangle)
+                        {
+                            g.FillRectangle(SelectedImage.ToImageSpace(item.BoundingBox), p.color);
+                        }
+                        else
+                        if (item.type == ROI.Type.Ellipse)
+                        {
+                            g.FillEllipse(SelectedImage.ToImageSpace(item.BoundingBox), p.color);
+                        }
+                        else
+                        if (item.type == ROI.Type.Freeform || item.type == ROI.Type.Polygon || item.type == ROI.Type.Polyline)
+                        {
+                            g.FillPolygon(SelectedImage.ToImageSpace(item.GetPointsF()), SelectedImage.ToImageSpace(item.BoundingBox), p.color);
+                        }
                     }
                 }
-            }
-            UpdateImage();
-            UpdateView();
+                UpdateImage();
+                UpdateView();
+            });
         }
 
         /// Draws the selected annotations on the image
@@ -3141,62 +3225,65 @@ namespace BioGTK
         /// @param ButtonPressEventArgs args
         private void Draw_ButtonPressEvent(object o, ButtonPressEventArgs args)
         {
-            Bio.Graphics.Graphics g = Bio.Graphics.Graphics.FromImage(SelectedBuffer);
-            List<ROI> rois = new List<ROI>();
-            rois.AddRange(SelectedImage.AnnotationsR);
-            rois.AddRange(SelectedImage.AnnotationsG);
-            rois.AddRange(SelectedImage.AnnotationsB);
-            foreach (ROI item in rois)
+            ImageCommandHistory.Run(SelectedImage, "draw annotations into pixels", () =>
             {
-                Bio.Graphics.Pen p = new Bio.Graphics.Pen(Tools.DrawColor, (int)Tools.StrokeWidth, SelectedBuffer.BitsPerPixel);
-                g.pen = p;
-                if (item.Selected)
+                Bio.Graphics.Graphics g = Bio.Graphics.Graphics.FromImage(SelectedBuffer);
+                List<ROI> rois = new List<ROI>();
+                rois.AddRange(SelectedImage.AnnotationsR);
+                rois.AddRange(SelectedImage.AnnotationsG);
+                rois.AddRange(SelectedImage.AnnotationsB);
+                foreach (ROI item in rois)
                 {
-                    if (item.type == ROI.Type.Line)
+                    Bio.Graphics.Pen p = new Bio.Graphics.Pen(Tools.DrawColor, (int)Tools.StrokeWidth, SelectedBuffer.BitsPerPixel);
+                    g.pen = p;
+                    if (item.Selected)
                     {
-                        PointD pf = SelectedImage.ToImageSpace(item.GetPoint(0));
-                        PointD pf2 = SelectedImage.ToImageSpace(item.GetPoint(1));
-                        g.DrawLine((int)pf.X, (int)pf.Y, (int)pf2.X, (int)pf2.Y);
-                    }
-                    else
-                    if (item.type == ROI.Type.Rectangle)
-                    {
-                        g.DrawRectangle(SelectedImage.ToImageSpace(item.BoundingBox));
-                    }
-                    else
-                    if (item.type == ROI.Type.Ellipse)
-                    {
-                        g.DrawEllipse(SelectedImage.ToImageSpace(item.BoundingBox));
-                    }
-                    else
-                    if (item.type == ROI.Type.Freeform || item.type == ROI.Type.Polygon || item.type == ROI.Type.Polyline)
-                    {
-                        if (item.closed)
+                        if (item.type == ROI.Type.Line)
                         {
-                            for (int i = 0; i < item.GetPointCount() - 1; i++)
-                            {
-                                PointD pf = SelectedImage.ToImageSpace(item.GetPoint(i));
-                                PointD pf2 = SelectedImage.ToImageSpace(item.GetPoint(i + 1));
-                                g.DrawLine((int)pf.X, (int)pf.Y, (int)pf2.X, (int)pf2.Y);
-                            }
-                            PointD pp = SelectedImage.ToImageSpace(item.GetPoint(0));
-                            PointD p2 = SelectedImage.ToImageSpace(item.GetPoint(item.GetPointCount() - 1));
-                            g.DrawLine((int)pp.X, (int)pp.Y, (int)p2.X, (int)p2.Y);
+                            PointD pf = SelectedImage.ToImageSpace(item.GetPoint(0));
+                            PointD pf2 = SelectedImage.ToImageSpace(item.GetPoint(1));
+                            g.DrawLine((int)pf.X, (int)pf.Y, (int)pf2.X, (int)pf2.Y);
                         }
                         else
+                        if (item.type == ROI.Type.Rectangle)
                         {
-                            for (int i = 0; i < item.GetPointCount() - 1; i++)
+                            g.DrawRectangle(SelectedImage.ToImageSpace(item.BoundingBox));
+                        }
+                        else
+                        if (item.type == ROI.Type.Ellipse)
+                        {
+                            g.DrawEllipse(SelectedImage.ToImageSpace(item.BoundingBox));
+                        }
+                        else
+                        if (item.type == ROI.Type.Freeform || item.type == ROI.Type.Polygon || item.type == ROI.Type.Polyline)
+                        {
+                            if (item.closed)
                             {
-                                PointD pf = SelectedImage.ToImageSpace(item.GetPoint(i));
-                                PointD pf2 = SelectedImage.ToImageSpace(item.GetPoint(i + 1));
-                                g.DrawLine((int)pf.X, (int)pf.Y, (int)pf2.X, (int)pf2.Y);
+                                for (int i = 0; i < item.GetPointCount() - 1; i++)
+                                {
+                                    PointD pf = SelectedImage.ToImageSpace(item.GetPoint(i));
+                                    PointD pf2 = SelectedImage.ToImageSpace(item.GetPoint(i + 1));
+                                    g.DrawLine((int)pf.X, (int)pf.Y, (int)pf2.X, (int)pf2.Y);
+                                }
+                                PointD pp = SelectedImage.ToImageSpace(item.GetPoint(0));
+                                PointD p2 = SelectedImage.ToImageSpace(item.GetPoint(item.GetPointCount() - 1));
+                                g.DrawLine((int)pp.X, (int)pp.Y, (int)p2.X, (int)p2.Y);
+                            }
+                            else
+                            {
+                                for (int i = 0; i < item.GetPointCount() - 1; i++)
+                                {
+                                    PointD pf = SelectedImage.ToImageSpace(item.GetPoint(i));
+                                    PointD pf2 = SelectedImage.ToImageSpace(item.GetPoint(i + 1));
+                                    g.DrawLine((int)pf.X, (int)pf.Y, (int)pf2.X, (int)pf2.Y);
+                                }
                             }
                         }
                     }
                 }
-            }
-            UpdateImage();
-            UpdateView();
+                UpdateImage();
+                UpdateView();
+            });
         }
 
         /// It pastes the selection.
@@ -3224,11 +3311,16 @@ namespace BioGTK
         /// @param o The object that triggered the event
         /// @param DeleteEventArgs
         /// https://developer.gnome.org/gtkmm-tutorial/stable/sec-events-delete.html.en
-        private void ImageView_DeleteEvent(object o, DeleteEventArgs args)
+        private async void ImageView_DeleteEvent(object o, DeleteEventArgs args)
+        {
+            args.RetVal = true;
+            if (!_destroyRequested) await WorkspaceRecovery.CloseViewerAsync(this);
+        }
+
+        internal void CloseApproved()
         {
             if (_destroyRequested)
             {
-                args.RetVal = true;
                 return;
             }
 
@@ -3237,7 +3329,6 @@ namespace BioGTK
             // Without this, GTK proceeds to destroy and then the TabsView
             // WindowStateEvent sees a non-visible viewer and calls Present(),
             // which recreates the native window as an empty shell.
-            args.RetVal = true;
 
             // Remove this viewer from the TabsView list BEFORE disposing images,
             // so no event handler can re-present it while we're tearing down.
@@ -3248,6 +3339,7 @@ namespace BioGTK
             for (int i = 0; i < this.Images.Count; i++)
             {
                 var item = this.Images[i];
+                AnnotationHistory.For(item).Clear();
                 BioLib.Images.images.Remove(item);
                 tabs?.RemoveTab(item.Filename);
                 item.Dispose();
@@ -3288,6 +3380,9 @@ namespace BioGTK
         {
             if (SelectedImage == null)
                 return;
+
+            App.tools?.FinishAnnotationGesture();
+            using var edit = AnnotationHistory.Begin(SelectedImage, "delete annotations");
 
             var toDelete = new HashSet<ROI>(selectedAnnotations);
             if (toDelete.Count == 0 && Tools.selectedROI != null)
@@ -3631,6 +3726,8 @@ namespace BioGTK
         /// @return The key that was pressed.
         private void ImageView_KeyPressEvent(object o, KeyPressEventArgs e)
         {
+            if (AnnotationHistoryUi.HandleShortcut(this, e))
+                return;
             Plugins.KeyDownEvent(o, e);
             keyDown = e.Event.Key;
 
@@ -4031,6 +4128,8 @@ namespace BioGTK
         /// converted into an ROI object and added to the list of annotations
         public void PasteSelection()
         {
+            App.tools?.FinishAnnotationGesture();
+            using var edit = AnnotationHistory.Begin(SelectedImage, "paste annotations");
             Clipboard clipboard = Clipboard.Get(Gdk.Selection.Clipboard);
             string text = clipboard.WaitForText();
             string[] sts = text.Split(BioImage.NewLine);
@@ -5670,6 +5769,8 @@ namespace BioGTK
             }
 
             bool imageChanged = selectedIndex != i;
+            if (imageChanged)
+                App.tools?.ResetAnnotationGesture();
             _isApplyingGoToImage = true;
             _suppressViewUpdates = true;
             try
