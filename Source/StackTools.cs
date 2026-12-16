@@ -182,7 +182,7 @@ namespace BioGTK
             if (stackBBox.Active == -1)
                 return;
             BioImage b = BioImage.MergeChannels(ImageA, ImageB);
-            App.tabsView.AddTab(b);
+            App.tabsView.AddGeneratedTab(b);
             UpdateStacks();
         }
 
@@ -193,7 +193,7 @@ namespace BioGTK
         private void MergeTBut_Clicked(object sender, EventArgs e)
         {
             if (ImageA != null)
-                App.tabsView.AddTab(BioImage.MergeT(ImageA));
+                App.tabsView.AddGeneratedTab(BioImage.MergeT(ImageA));
         }
 
         /// MergeZBut_Clicked() is a function that is called when the MergeZBut button is clicked
@@ -203,7 +203,7 @@ namespace BioGTK
         private void MergeZBut_Clicked(object sender, EventArgs e)
         {
             if (ImageA != null)
-                App.tabsView.AddTab(BioImage.MergeZ(ImageA));
+                App.tabsView.AddGeneratedTab(BioImage.MergeZ(ImageA));
         }
 
         /// This function takes the image in the active tab, and creates a new image from a subset of
@@ -219,7 +219,7 @@ namespace BioGTK
                 return;
             BioImage b = BioImage.Substack(ImageA, ImageA.series, (int)zStartBox.Value, (int)zEndBox.Value, (int)cStartBox.Value, (int)cEndBox.Value, (int)tStartBox.Value, (int)tEndBox.Value);
             UpdateStacks();
-            App.tabsView.AddTab(b);
+            App.tabsView.AddGeneratedTab(b);
         }
 
         /// It takes the image in the active tab, splits it into its component channels, and creates a
@@ -236,7 +236,7 @@ namespace BioGTK
             BioImage[] bms = ImageA.SplitChannels();
             for (int i = 0; i < bms.Length; i++)
             {
-                App.tabsView.AddTab(bms[i]);
+                App.tabsView.AddGeneratedTab(bms[i]);
             }
             UpdateStacks();
         }

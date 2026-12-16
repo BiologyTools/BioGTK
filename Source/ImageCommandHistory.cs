@@ -14,6 +14,7 @@ internal sealed class ImageCommandHistory : IDisposable
 
     internal ImageCommandHistory(BioImage image, string description)
     {
+        if (DocumentChanges.IsSaving(image)) throw new InvalidOperationException("Wait for the image to finish saving before editing it.");
         this.image = image;
         this.description = description;
         App.tools?.FinishAnnotationGesture();

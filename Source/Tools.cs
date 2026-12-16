@@ -358,6 +358,7 @@ namespace BioGTK
         // -----------------------------
         public void ToolDown(PointD e, ButtonPressEventArgs buts)
         {
+            if (ImageView.SelectedImage is { } savingImage && DocumentChanges.IsSaving(savingImage)) return;
             if (App.viewer == null || currentTool == null || ImageView.SelectedImage == null)
                 return;
 

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -354,6 +354,7 @@ namespace BioGTK.ML
                     bb.Resolutions.Add(new Resolution(bb.SizeX, bb.SizeY, bb.Buffers[0].PixelFormat, b.PhysicalSizeX, b.PhysicalSizeY, b.PhysicalSizeZ, b.StageSizeX, b.StageSizeY, b.StageSizeZ));
                     bb.Volume = b.Volume;
                     BioImage.AutoThreshold(bb, true);
+                    DocumentChanges.Change(bb, DocumentChange.All);
                     Images.AddImage(bb);
                 }
                 else
@@ -495,7 +496,7 @@ namespace BioGTK.ML
                     bb.Resolutions.Add(new Resolution(bb.SizeX, bb.SizeY, bb.Buffers[0].PixelFormat, b.PhysicalSizeX, b.PhysicalSizeY, b.PhysicalSizeZ, b.StageSizeX, b.StageSizeY, b.StageSizeZ));
                     bb.Volume = b.Volume;
                     BioImage.AutoThreshold(bb, true);
-                    App.tabsView.AddTab(bb);
+                    App.tabsView.AddGeneratedTab(bb);
                 }
                 else
                     throw new NotImplementedException();

@@ -71,14 +71,29 @@ namespace BioGTK
                 if (tabsView.GetTabLabel(tabsView.GetNthPage(i)) is Label label)
                     label.Text = string.Join(", ", viewers[i].Images.Select(WorkspaceRecovery.Decorate));
         }
-        internal async Task<BioImage> OpenWorkspaceImageAsync(string source, int series, ImageView? group = null)
+        internal async Task<BioImage> OpenWorkspaceImageAsync(string source, int series, ImageView group = null, string displayName = null)
         {
+            BioImage existing = null;
+            await InvokeOnGtkThreadAsync(() =>
+            {
+                existing = ImageView.GetOpenViewers().SelectMany(v => v.Images).FirstOrDefault(image =>
+                    string.Equals(image.SourceFile, source, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) && image.series == series);
+                if (existing != null && DocumentChanges.IsDirty(existing))
+                    throw new InvalidOperationException("This image is already open with unsaved changes; its current work was kept.");
+            }).ConfigureAwait(false);
+            if (existing != null) return existing;
             var image = await BioImage.OpenFile(source, series, false, false, false, 0, 0, 800, 600).ConfigureAwait(false)
                 ?? throw new IOException("The image reader returned no image.");
             try
             {
                 await InvokeOnGtkThreadAsync(() =>
                 {
+                    if (!string.IsNullOrWhiteSpace(displayName))
+                    {
+                        string name = viewers.Any(v => v.Images.Any(other => other.Filename == displayName))
+                            ? Images.GetImageName(displayName) : displayName;
+                        image.Rename(name);
+                    }
                     if (group == null) AddTab(image, source, retryOnGtkThread: false);
                     else { Images.AddImage(image); group.AddImage(image); }
                 }).ConfigureAwait(false);
@@ -811,6 +826,7 @@ namespace BioGTK
         private async Task RunCommandMenuItemAsync(MenuItem m)
         {
             BioImage sourceImage = ImageView.SelectedImage;
+            if (sourceImage == null || DocumentChanges.IsSaving(sourceImage)) return;
             App.tools?.FinishAnnotationGesture();
             using var commandLock = AnnotationHistory.For(sourceImage).LockCommand();
             BioImage bm;
@@ -892,6 +908,7 @@ namespace BioGTK
                 if (preserveAnnotations)
                     PreserveSourceAnnotations(sourceImage, resultImage,
                         labelOverlays: viewer?.GetZarrLabelOverlaysForImage(sourceImage));
+                if (!ReferenceEquals(sourceImage, resultImage)) WorkspaceRecovery.MarkGenerated(resultImage);
                 AddTab(resultImage);
                 var resultViewer = viewers.FirstOrDefault(candidate => candidate.Images.Contains(resultImage));
                 if (viewer != null && viewers.Contains(viewer) && viewer.Images.Contains(sourceImage) &&
@@ -946,6 +963,7 @@ namespace BioGTK
             {
                 if (attached)
                     return;
+                WorkspaceRecovery.Forget(result);
                 resultViewer.ReleaseCommandViewer();
                 result.Dispose();
             }
@@ -1406,6 +1424,9 @@ namespace BioGTK
             string outputPath = filechooser.Filename;
             filechooser.Hide();
 
+            App.tools?.FinishAnnotationGesture();
+            var writtenRevision = DocumentChanges.Current(image);
+            using var saveLock = DocumentChanges.LockSaving([image]);
             using var cancellation = new CancellationTokenSource();
             var cancellationLock = new object();
             bool saving = true;
@@ -1446,6 +1467,7 @@ namespace BioGTK
                     Zarr.WriteRoiSnapshot(image, annotations, staging, cancellation.Token);
                     Zarr.SaveLabelOverlaysAsync(image, annotations, staging, cancellation.Token).GetAwaiter().GetResult();
                 }, cancellation.Token)).ConfigureAwait(false);
+                await InvokeOnGtkThreadAsync(() => WorkspaceRecovery.MarkSaved(image, writtenRevision, outputPath)).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -1856,7 +1878,7 @@ namespace BioGTK
             b.Buffers.Clear();
             b.Buffers.Add(new Bitmap((int)b.PyramidalOrigin.X, (int)b.PyramidalOrigin.Y,PixelFormat.Format32bppArgb));
             Images.AddImage(b);
-            AddTab(b);
+            AddGeneratedTab(b);
         }
 
         private void ToShortMenu_ButtonPressEvent(object o, ButtonPressEventArgs args)
@@ -2174,6 +2196,16 @@ namespace BioGTK
         public void AddTab(BioImage im, string? sourcePath = null) =>
             AddTab(im, sourcePath, retryOnGtkThread: true);
 
+        internal void AddGeneratedTab(BioImage image)
+        {
+            if (image == null) return;
+            DocumentChanges.Change(image, DocumentChange.All);
+            WorkspaceRecovery.MarkGenerated(image);
+            if (viewers.Any(v => v.Images.Any(other => !ReferenceEquals(other, image) && other.Filename == image.Filename)))
+                image.Rename(Images.GetImageName(image.Filename));
+            AddTab(image);
+        }
+
         private void AddTab(BioImage im, string? sourcePath, bool retryOnGtkThread)
         {
             
@@ -2262,6 +2294,7 @@ namespace BioGTK
                     RememberRecentImage(sourcePath ?? im.SourceFile);
                     GLib.Timeout.Add(16, () =>
                     {
+                        if (!viewers.Contains(v)) return false;
                         if (v.View == null || !v.View.IsRealized || v.View.AllocatedWidth <= 1 || v.View.AllocatedHeight <= 1)
                             return true;
 
@@ -2796,20 +2829,30 @@ namespace BioGTK
         /// @return The response type of the dialog.
         protected async void saveSelectedTiffClick(object sender, EventArgs a)
         {
-            filechooser = new FileChooserDialog("Save Selected Image To TIFF", this, FileChooserAction.Save, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
+            if (App.viewer == null || ImageView.SelectedImage == null) return;
+            App.tools?.FinishAnnotationGesture();
+            using var filechooser = new FileChooserDialog("Save Selected Image To TIFF", this, FileChooserAction.Save, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
             if (filechooser.Run() != (int)ResponseType.Accept)
                 return;
+            string destination = filechooser.Filename;
             filechooser.Hide();
             BioImage[] savedImages = [ImageView.SelectedImage];
             var revisions = savedImages.Select(DocumentChanges.Current).ToArray();
+            using var saveLock = DocumentChanges.LockSaving(savedImages);
             StartProgress("Save Selected Tiff","Saving");
-            await BioImage.SaveAsync(filechooser.Filename, ImageView.SelectedImage.Filename, 0, false);
-            await InvokeOnGtkThreadAsync(() =>
+            try
             {
-                for (int i = 0; i < savedImages.Length; i++)
-                    WorkspaceRecovery.MarkSaved(savedImages[i], revisions[i], filechooser.Filename, series: i);
-            });
-            StopProgress();
+                var savedAnnotations = savedImages.Select(image => AnnotationArchive.Capture(image, image.SourceFile)).ToArray();
+                await BioImage.SaveAsync(destination, savedImages[0].Filename, 0, false);
+                var annotationPaths = await WorkspaceRecovery.WriteTiffAnnotationsAsync(savedAnnotations, destination);
+                await InvokeOnGtkThreadAsync(() =>
+                {
+                    for (int i = 0; i < savedImages.Length; i++)
+                        WorkspaceRecovery.MarkSaved(savedImages[i], revisions[i], destination, series: i, annotationPath: annotationPaths[i]);
+                });
+            }
+            catch (Exception error) { await InvokeOnGtkThreadAsync(() => ShowImageExportFailure("TIFF Save Failed", error)); }
+            finally { StopProgress(); }
         }
         /// This function saves the selected image in the OME-TIFF format
         /// 
@@ -2846,10 +2889,12 @@ namespace BioGTK
 
         internal async Task<bool> SaveOmeImagesAsync(ImageView? viewer, BioImage[] sources, string destination, bool savePlanes)
         {
+            App.tools?.FinishAnnotationGesture();
             if (sources.Length == 0)
                 return false;
 
             var revisions = sources.Select(DocumentChanges.Current).ToArray();
+            using var saveLock = DocumentChanges.LockSaving(sources);
             bool succeeded = false;
             using var cancellation = new CancellationTokenSource();
             var token = cancellation.Token;
@@ -2942,20 +2987,30 @@ namespace BioGTK
         /// @return The response type of the filechooser dialog.
         protected async void saveTabTiffMenuClick(object sender, EventArgs a)
         {
-            filechooser = new FileChooserDialog("Save Tab as an image.", this, FileChooserAction.Save, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
+            if (App.viewer == null || ImageView.SelectedImage == null) return;
+            App.tools?.FinishAnnotationGesture();
+            using var filechooser = new FileChooserDialog("Save Tab as an image.", this, FileChooserAction.Save, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
             if (filechooser.Run() != (int)ResponseType.Accept)
                 return;
+            string destination = filechooser.Filename;
             filechooser.Hide();
             BioImage[] savedImages = App.viewer.Images.ToArray();
             var revisions = savedImages.Select(DocumentChanges.Current).ToArray();
+            using var saveLock = DocumentChanges.LockSaving(savedImages);
             StartProgress("Save Selected Tiff", "Saving");
-            await BioImage.SaveSeriesAsync(App.viewer.Images.ToArray(), filechooser.Filename, false);
-            await InvokeOnGtkThreadAsync(() =>
+            try
             {
-                for (int i = 0; i < savedImages.Length; i++)
-                    WorkspaceRecovery.MarkSaved(savedImages[i], revisions[i], filechooser.Filename, series: i);
-            });     
-            StopProgress();
+                var savedAnnotations = savedImages.Select(image => AnnotationArchive.Capture(image, image.SourceFile)).ToArray();
+                await BioImage.SaveSeriesAsync(savedImages, destination, false);
+                var annotationPaths = await WorkspaceRecovery.WriteTiffAnnotationsAsync(savedAnnotations, destination);
+                await InvokeOnGtkThreadAsync(() =>
+                {
+                    for (int i = 0; i < savedImages.Length; i++)
+                        WorkspaceRecovery.MarkSaved(savedImages[i], revisions[i], destination, series: i, annotationPath: annotationPaths[i]);
+                });
+            }
+            catch (Exception error) { await InvokeOnGtkThreadAsync(() => ShowImageExportFailure("TIFF Save Failed", error)); }
+            finally { StopProgress(); }
         }
         /// This function is called when the user clicks the "Save Series" menu item
         /// 
@@ -2963,20 +3018,30 @@ namespace BioGTK
         /// @param EventArgs The EventArgs class is the base class for classes containing event data.
         protected async void saveSeriesMenuClick(object sender, EventArgs a)
         {
-            filechooser = new FileChooserDialog("Save TIFF series.", this, FileChooserAction.Save, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
+            if (App.viewer == null || ImageView.SelectedImage == null) return;
+            App.tools?.FinishAnnotationGesture();
+            using var filechooser = new FileChooserDialog("Save TIFF series.", this, FileChooserAction.Save, "Cancel", ResponseType.Cancel, "OK", ResponseType.Accept);
             if (filechooser.Run() != (int)ResponseType.Accept)
                 return;
+            string destination = filechooser.Filename;
             filechooser.Hide();
             BioImage[] savedImages = App.viewer.Images.ToArray();
             var revisions = savedImages.Select(DocumentChanges.Current).ToArray();
+            using var saveLock = DocumentChanges.LockSaving(savedImages);
             StartProgress("Save Selected Tiff", "Saving");
-            await BioImage.SaveSeriesAsync(App.viewer.Images.ToArray(), filechooser.Filename, true);
-            await InvokeOnGtkThreadAsync(() =>
+            try
             {
-                for (int i = 0; i < savedImages.Length; i++)
-                    WorkspaceRecovery.MarkSaved(savedImages[i], revisions[i], filechooser.Filename, series: i);
-            });
-            StopProgress();
+                var savedAnnotations = savedImages.Select(image => AnnotationArchive.Capture(image, image.SourceFile)).ToArray();
+                await BioImage.SaveSeriesAsync(savedImages, destination, true);
+                var annotationPaths = await WorkspaceRecovery.WriteTiffAnnotationsAsync(savedAnnotations, destination);
+                await InvokeOnGtkThreadAsync(() =>
+                {
+                    for (int i = 0; i < savedImages.Length; i++)
+                        WorkspaceRecovery.MarkSaved(savedImages[i], revisions[i], destination, series: i, annotationPath: annotationPaths[i]);
+                });
+            }
+            catch (Exception error) { await InvokeOnGtkThreadAsync(() => ShowImageExportFailure("TIFF Save Failed", error)); }
+            finally { StopProgress(); }
         }
         /// This function is called when the user clicks the "Images to Stack" button
         /// 
@@ -2996,7 +3061,7 @@ namespace BioGTK
             filechooser.Hide();
             string[] sts = filechooser.Filenames;
             BioImage b = BioImage.ImagesToStack(sts, true);
-            AddTab(b);
+            AddGeneratedTab(b);
         }
 
         /// If the tools window is not open, open it

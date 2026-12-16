@@ -26,8 +26,9 @@ internal sealed class AnnotationHistory
         (state with { Roi = copy, Data = state.Data with { Mask = copy.roiMask } }).Restore();
         return copy;
     }
-    internal bool CanUndo => depth == 0 && commandDepth == 0 && undo.Count > 0;
-    internal bool CanRedo => depth == 0 && commandDepth == 0 && redo.Count > 0;
+    internal bool IsBusy => depth > 0 || commandDepth > 0;
+    internal bool CanUndo => !IsBusy && undo.Count > 0 && !undo[^1].Images.Any(DocumentChanges.IsSaving);
+    internal bool CanRedo => !IsBusy && redo.Count > 0 && !redo.Peek().Images.Any(DocumentChanges.IsSaving);
     internal IDisposable LockCommand()
     {
         commandDepth++;
@@ -145,6 +146,7 @@ internal sealed class AnnotationHistory
     private sealed record TrackedEdit(IEdit Edit, RevisionChange[] Revisions) : IEdit
     {
         public string Description => Edit.Description;
+        public IReadOnlyList<BioImage> Images => Edit.Images;
         public long StorageBytes => Edit.StorageBytes;
         public bool Undo()
         {

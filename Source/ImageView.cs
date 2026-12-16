@@ -67,44 +67,43 @@ namespace BioGTK
             image.Coordinate.T, origin.X, origin.Y, scale.Width, scale.Height,
             image.PyramidalOrigin.X, image.PyramidalOrigin.Y, image.Resolution, (int)Mode,
             ShowMasks, showRROIs, showGROIs, showBROIs, (int[])image.rgbChannels.Clone(),
-            image.Channels.Select(c => new WorkspaceChannel(c.range.Select(r => r.Min).ToArray(), c.range.Select(r => r.Max).ToArray())).ToArray());
+            image.Channels.Select(WorkspaceViewSettings.CaptureChannel).ToArray());
 
-        internal void RestoreWorkspaceView(BioImage image, WorkspaceView state)
+        internal Task RestoreWorkspaceView(BioImage image, WorkspaceView state)
         {
+            var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int attempts = 0;
             // Wait until the initial fit-to-window pass has a usable viewport.
             GLib.Timeout.Add(30, () =>
             {
-                if (_destroyRequested || !Images.Contains(image)) return false;
+                if (_destroyRequested || !Images.Contains(image)) { completed.TrySetResult(); return false; }
+                if (++attempts > 1000) { completed.TrySetException(new IOException("The image viewport did not become ready for restoration.")); return false; }
                 if (View == null || !View.IsRealized || View.AllocatedWidth <= 1 || View.AllocatedHeight <= 1) return true;
-                App.viewer = this;
-                GoToImage(Images.IndexOf(image));
-                RestoreWorkspaceData(image, state);
-                if (double.IsFinite(state.OriginX) && double.IsFinite(state.OriginY)) origin = new PointD(state.OriginX, state.OriginY);
-                if (state.ScaleX > 0 && state.ScaleY > 0 && double.IsFinite(state.ScaleX) && double.IsFinite(state.ScaleY))
-                    scale = new SizeF((float)Math.Clamp(state.ScaleX, MinimumStackScale, MaximumStackScale),
-                        (float)Math.Clamp(state.ScaleY, MinimumStackScale, MaximumStackScale));
-                if (state.Resolution > 0 && double.IsFinite(state.Resolution)) image.Resolution = state.Resolution;
-                if (double.IsFinite(state.PyramidX) && double.IsFinite(state.PyramidY)) image.PyramidalOrigin = new PointD(state.PyramidX, state.PyramidY);
-                ShowMasks = state.Masks;
-                showRROIs = state.Red; showGROIs = state.Green; showBROIs = state.Blue;
-                if (Enum.IsDefined(typeof(ViewMode), state.Mode)) Mode = (ViewMode)state.Mode;
-                UpdateGUI();
-                UpdateView();
+                try
+                {
+                    App.viewer = this;
+                    GoToImage(Images.IndexOf(image));
+                    RestoreWorkspaceData(image, state);
+                    if (double.IsFinite(state.OriginX) && double.IsFinite(state.OriginY)) origin = new PointD(state.OriginX, state.OriginY);
+                    if (state.ScaleX > 0 && state.ScaleY > 0 && double.IsFinite(state.ScaleX) && double.IsFinite(state.ScaleY))
+                        scale = new SizeF((float)Math.Clamp(state.ScaleX, MinimumStackScale, MaximumStackScale),
+                            (float)Math.Clamp(state.ScaleY, MinimumStackScale, MaximumStackScale));
+                    if (state.Resolution > 0 && double.IsFinite(state.Resolution)) image.Resolution = state.Resolution;
+                    if (double.IsFinite(state.PyramidX) && double.IsFinite(state.PyramidY)) image.PyramidalOrigin = new PointD(state.PyramidX, state.PyramidY);
+                    ShowMasks = state.Masks;
+                    showRROIs = state.Red; showGROIs = state.Green; showBROIs = state.Blue;
+                    if (Enum.IsDefined(typeof(ViewMode), state.Mode)) Mode = (ViewMode)state.Mode;
+                    if (image.isPyramidal) PreparePyramidalCoordinateRender(channelChanged: true);
+                    UpdateGUI();
+                    UpdateView();
+                    completed.TrySetResult();
+                }
+                catch (Exception error) { completed.TrySetException(error); }
                 return false;
             });
+            return completed.Task;
         }
-        internal static void RestoreWorkspaceData(BioImage image, WorkspaceView state)
-        {
-            image.Coordinate = new ZCT(Math.Clamp(state.Z, 0, Math.Max(0, image.SizeZ - 1)),
-                Math.Clamp(state.C, 0, Math.Max(0, image.SizeC - 1)), Math.Clamp(state.T, 0, Math.Max(0, image.SizeT - 1)));
-            if (state.Rgb is { Length: 3 }) image.rgbChannels = state.Rgb.Select(c => Math.Clamp(c, 0, Math.Max(0, image.SizeC - 1))).ToArray();
-            for (int c = 0; c < Math.Min(image.Channels.Count, state.Channels?.Length ?? 0); c++)
-            {
-                var saved = state.Channels![c];
-                for (int r = 0; r < Math.Min(image.Channels[c].range.Length, Math.Min(saved.Min.Length, saved.Max.Length)); r++)
-                    if (saved.Min[r] <= saved.Max[r]) image.Channels[c].range[r] = new IntRange(saved.Min[r], saved.Max[r]);
-            }
-        }
+        internal static void RestoreWorkspaceData(BioImage image, WorkspaceView state) => WorkspaceViewSettings.Apply(image, state);
         private bool _updatingCoordinate = false;
         private bool _maximizeOnFirstShow;
         //public List<SKImage> SKImages = new List<SKImage>();

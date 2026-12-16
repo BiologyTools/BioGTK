@@ -52,6 +52,18 @@ History covers annotation drawing, moving, resizing, properties, deletion, paste
 
 History lasts for the current session, with up to 50 steps. Pixel snapshots use temporary files, with older steps removed above a 1 GiB history budget (the newest step is retained). Closing an image clears its associated history. Saving/exporting files, arbitrary C# scripts, and external applications' side effects are not undone.
 
+## Saving and session recovery
+
+An asterisk beside an image name marks unsaved annotations or pixels. Undoing back to the saved state removes the marker; Redo restores it. Closing an edited image, a tab window, or the application offers **Save / Discard / Cancel**. A cancelled or failed save keeps the documents open.
+
+Use **File → Save changes…** to save annotations, or an OME-TIFF when pixels have changed. **Save annotations…** writes a lossless `.bgannotations` file, including masks, styles, and labels; **Open annotations…** restores one and supports Undo. Standard TIFF saves also write an annotation sidecar (`.bgannotations`, numbered per series for multi-image exports), so keep these files together. OME-TIFF and Zarr saves update the saved-state marker after successful completion.
+
+BioGTK checkpoints the workspace every 30 seconds in the **Workspace** folder under its user-data directory (Windows: `%LOCALAPPDATA%\BioGTK`; macOS: `~/Library/Application Support/BioGTK`; Linux: `~/.local/share/BioGTK`). Annotation recovery files are separate from source images. Modified in-memory stacks get pixel checkpoints; temporary file-backed image results are copied into recovery storage. These checkpoints can require significant disk space for large processed images.
+
+At startup, choose **Restore** to reopen the previous session or recover interrupted work. **Not now** keeps it available through **File → Restore previous session…**. Restoration includes image groups, names, the active image, Z/C/T position, pan and zoom, display modes, channel mappings, ranges, names, wavelengths, colors, and mask visibility. Missing or changed source files are reported and their recovery data is retained. Another running BioGTK instance's checkpoint is left alone.
+
+Autosave does not make an image explicitly saved, and Undo history itself remains session-only. Save processed pyramidal images explicitly; annotation checkpoints do not replace the underlying full-resolution pyramid with edited preview pixels. Changes since the last completed checkpoint can be lost after a crash.
+
 ## Scripting
 -  Save scripts into "StartupPath/Scripts" with ".cs" ending.
 -  Open script editor and recorder from menu.

@@ -8,6 +8,10 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../AnnotationHistory.cs" Link="AnnotationHistory.cs" />
+    <Compile Include="../DocumentChanges.cs" Link="DocumentChanges.cs" />
+    <Compile Include="../DocumentClosePolicy.cs" Link="DocumentClosePolicy.cs" />
+    <Compile Include="../AnnotationArchive.cs" Link="AnnotationArchive.cs" />
+    <Compile Include="../WorkspaceStore.cs" Link="WorkspaceStore.cs" />
     <Compile Include="../ImageCommandHistory.cs" Link="ImageCommandHistory.cs" />
     <Compile Include="../AnnotationHistoryUi.cs" Link="AnnotationHistoryUi.cs" />
     <Compile Include="HistoryTests.csx" />
