@@ -70,6 +70,14 @@ namespace BioGTK
             run.Show();
             Console.WriteLine("Parsing arguments.");
             App.tabsView = TabsView.Create();
+            WorkspaceRecovery.Initialize();
+            bool offeredRecovery = false;
+            Shown += async (_, _) =>
+            {
+                if (offeredRecovery) return;
+                offeredRecovery = true;
+                await WorkspaceRecovery.OfferRestoreAsync(this);
+            };
             Console.WriteLine("Initializing nodes.");    
             InitItems();
             App.MoveToMain(this);
@@ -233,10 +241,10 @@ namespace BioGTK
         /// <summary> Handle Close of Form, Quit Application. </summary>
         /// <param name="sender"> Source of the event. </param>
         /// <param name="a">      Event information to send to registered event handlers. </param>
-        protected void OnLocalDeleteEvent(object sender, DeleteEventArgs a)
+        protected async void OnLocalDeleteEvent(object sender, DeleteEventArgs a)
         {
-            Application.Quit();
             a.RetVal = true;
+            await WorkspaceRecovery.QuitAsync(this);
         }
 
         /// <summary> Handle Click of Button. </summary>
