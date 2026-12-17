@@ -1,7 +1,10 @@
 <Project>
   <!-- Keep the tag's compile-time API and the complete, publicly available IKVM runtime together. -->
-  <ItemGroup>
+  <ItemGroup Condition="'$(BioGTKWindowsIkvmVersion)' == ''">
     <PackageReference Include="IKVM11" Version="8.15.5" ExcludeAssets="runtime" />
     <PackageReference Include="IKVM" Version="8.15.0" IncludeAssets="runtime" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(BioGTKWindowsIkvmVersion)' != ''">
+    <PackageReference Include="IKVM11" Version="$(BioGTKWindowsIkvmVersion)" />
   </ItemGroup>
 </Project>

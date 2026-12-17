@@ -81,6 +81,16 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP 'publish'
           $options = @("-p:BioGTKRoot=$source", '-p:RuntimeIdentifiers=win-x64', '-p:GeneratePackageOnBuild=false', '-p:RestoreNoHttpCache=true')
           $options += "-p:CustomAfterMicrosoftCommonTargets=$scripts\Runtime.targets"
+          if ([version]$env:BIOGTK_VERSION -ge [version]'6.9.0') {
+            $options += '-p:BioGTKWindowsIkvmVersion=8.15.6'
+          }
+          # The launcher lives outside the tagged checkout but uses the same local NuGet feed.
+          $launcherFeed = Join-Path (Resolve-Path packaging).Path 'Source\nuget'
+          New-Item -ItemType Directory -Force -Path $launcherFeed | Out-Null
+          $taggedFeed = Join-Path $source 'Source\nuget'
+          if (Test-Path -LiteralPath $taggedFeed) {
+            Get-ChildItem -LiteralPath $taggedFeed -Filter '*.nupkg' -File | Copy-Item -Destination $launcherFeed
+          }
           dotnet publish "$scripts/BioGTKApp.csproj" -c Release -r win-x64 --self-contained true @options -o $out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
