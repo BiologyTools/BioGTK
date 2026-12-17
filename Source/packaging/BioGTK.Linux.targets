@@ -1,9 +1,16 @@
 <Project>
   <PropertyGroup>
     <BioGTKLinuxIkvmVersion Condition="'$(BioGTKLinuxIkvmVersion)' == ''">8.15.5</BioGTKLinuxIkvmVersion>
+    <BioGTKLinuxUseFijiReader Condition="'$(BioGTKLinuxUseFijiReader)' == ''">true</BioGTKLinuxUseFijiReader>
   </PropertyGroup>
   <ItemGroup Condition="'$(RuntimeIdentifier)' == 'linux-x64' Or '$(RuntimeIdentifier)' == 'linux-arm64'">
-    <PackageReference Include="IKVM11" Version="$(BioGTKLinuxIkvmVersion)" GeneratePathProperty="true" />
+    <PackageReference Include="IKVM11" Version="[$(BioGTKLinuxIkvmVersion)]" GeneratePathProperty="true" />
+  </ItemGroup>
+
+  <!-- BioLib already uses Fiji's Bio-Formats reader with this Linux Java runtime. -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'BioGTK' And '$(BioGTKLinuxUseFijiReader)' == 'true' And ('$(RuntimeIdentifier)' == 'linux-x64' Or '$(RuntimeIdentifier)' == 'linux-arm64')">
+    <PackageReference Remove="BioFormats.NET6" />
+    <PackageReference Include="Fiji.NET" Version="0.1.3" Aliases="BioFormats" />
   </ItemGroup>
 
   <Target Name="UseMatchingLinuxIkvmRuntime" AfterTargets="ComputeResolvedFilesToPublishList"

@@ -34,6 +34,13 @@ jobs:
           - rid: linux-arm64
             runner: ubuntu-24.04-arm
     steps:
+      - name: Check out current Linux packaging targets
+        uses: actions/checkout@v7
+        with:
+          path: packaging
+          sparse-checkout: Source/packaging
+          persist-credentials: false
+
       - name: Check out the BioGTK release tag
         uses: actions/checkout@v7
         with:
@@ -62,6 +69,8 @@ jobs:
         env:
           RID: ${{ matrix.rid }}
           BioGTKLinuxIkvmVersion: ${{ vars.BIOGTK_LINUX_IKVM_VERSION }}
+          BioGTKLinuxUseFijiReader: ${{ vars.BIOGTK_LINUX_USE_FIJI_READER }}
+          RestoreAdditionalProjectSources: ${{ vars.BIOGTK_LINUX_IKVM_FEED }}
         run: |
           # The launcher in .github/macos is also used for Linux. Its entry point only initializes GTK.
           version="${RELEASE_TAG#Release-}"
@@ -83,6 +92,8 @@ jobs:
             </ItemGroup>
           </Project>
           XML
+          else
+            linux_targets="$GITHUB_WORKSPACE/packaging/Source/packaging/BioGTK.Linux.targets"
           fi
           dotnet publish .github/macos/BioGTKApp.csproj -c Release -r "$RID" --self-contained true \
             -p:RuntimeIdentifiers="$RID" -p:GeneratePackageOnBuild=false -p:RestoreNoHttpCache=true \

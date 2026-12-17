@@ -50,6 +50,12 @@ namespace BioGTKApp
 
 The repository's `NuGet.Config` restores Automation.NET from `Source/nuget`. The package includes its .NET 10 assembly and corresponding source. Consumers of the BioGTK NuGet package need this feed in their NuGet configuration while Automation.NET is distributed through this checkout.
 
+## Linux release runtime
+
+Linux release builds need an IKVM11 package with matching `IKVM.CoreLib.dll`, `IKVM.Java.dll`, and `IKVM.Runtime.dll` files under `runtimes/linux/lib/net8.0`. The BioGTK 6.9.0 Linux archives use the complete `8.15.6-local.1` build and share the Bio-Formats reader bundled in Fiji with BioLib.
+
+For GitHub Actions, set `BIOGTK_LINUX_IKVM_VERSION` to the exact package version and `BIOGTK_LINUX_IKVM_FEED` to a NuGet source the runner can reach. For local builds, set `BioGTKLinuxIkvmVersion` and use `RestoreAdditionalProjectSources` for the feed or local package directory.
+
 ## Setting up segmentation models
 
 ### Segment Anything 2
