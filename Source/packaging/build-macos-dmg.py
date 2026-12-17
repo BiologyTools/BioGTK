@@ -124,12 +124,12 @@ def require_architecture(binary, architecture):
 
 def use_compatible_ikvm_runtime(publish, deps_path, assets_path):
     deps = json.loads(deps_path.read_text(encoding="utf-8"))
-    package = "IKVM11/8.15.5"
     target = deps["targets"][deps["runtimeTarget"]["name"]]
-    if package not in target:
+    package = next((name for name in ("IKVM11/8.15.5", "IKVM11/8.15.6") if name in target), None)
+    if package is None:
         return deps
 
-    # This package's macOS net6.0 runtime has the Java 11 NIO bridge that Bio-Formats uses.
+    # Use the macOS net6.0 assemblies for the Java 11 NIO bridge used by Bio-Formats.
     assets = json.loads(assets_path.read_text(encoding="utf-8"))
     package_path = assets["libraries"][package]["path"]
     runtime = target[package]["runtime"]
@@ -161,18 +161,33 @@ def verify_ikvm_runtime(publish, deps, rid):
             raise ValueError(f"Publish is missing {name}")
 
 
-def configure_imagej_dialogs(publish, args, architecture):
-    toolkit = publish / f"ikvm/osx-{args.arch}/bin/libawt_lwawt.dylib"
+def configure_imagej_dialogs(publish, args, architecture, deps, assets_path):
+    rid = f"osx-{args.arch}"
+    toolkit = publish / "ikvm" / rid / "bin" / "libawt_lwawt.dylib"
+    target = deps["targets"][deps["runtimeTarget"]["name"]]
+    needs_awt_bridge = "IKVM11/8.15.6" in target
     if args.ikvm_awt_library:
         require_architecture(args.ikvm_awt_library, architecture)
         if not toolkit.is_file():
             raise ValueError(f"Publish is missing {toolkit.relative_to(publish)}")
         shutil.copyfile(args.ikvm_awt_library, toolkit)
+    elif needs_awt_bridge:
+        # Both packages depend on IKVM.Image 8.15.0. Restore only the native bridge from 8.15.5.
+        assets = json.loads(assets_path.read_text(encoding="utf-8"))
+        bridge_path = Path("ikvm11/8.15.5/ikvm/any") / rid / "bin"
+        bridge_dir = next((Path(folder) / bridge_path for folder in assets["packageFolders"]
+                           if (Path(folder) / bridge_path).is_dir()), None)
+        if bridge_dir is None:
+            raise FileNotFoundError(f"Missing the restored IKVM11 macOS AWT bridge for {rid}")
+        for name in (toolkit.name, "libawt_lwawt_impl.dylib"):
+            source = bridge_dir / name
+            require_architecture(source, architecture)
+            shutil.copyfile(source, toolkit.parent / name)
 
     symbols = run("nm", "-arch", architecture, "-gU", toolkit, capture=True) if toolkit.is_file() else ""
     has_initializer = any(line.endswith(" T _JNI_OnLoad") for line in symbols.splitlines())
-    if args.ikvm_awt_library and not has_initializer:
-        raise ValueError("The supplied IKVM AWT library is missing the macOS JNI_OnLoad initializer")
+    if (args.ikvm_awt_library or needs_awt_bridge) and not has_initializer:
+        raise ValueError("The selected IKVM AWT library is missing the macOS JNI_OnLoad initializer")
     if not has_initializer:
         return
 
@@ -433,12 +448,10 @@ def build(args, gtk_prefix):
                          "macro-functions.txt", "macro-commands.csv"):
             if not (publish / required).is_file():
                 raise ValueError(f"Publish is missing {required}")
-        deps = use_compatible_ikvm_runtime(
-            publish, publish / f"{APP_NAME}.deps.json",
-            work / "artifacts" / "obj" / args.app_project.stem / "project.assets.json",
-        )
+        assets_path = work / "artifacts" / "obj" / args.app_project.stem / "project.assets.json"
+        deps = use_compatible_ikvm_runtime(publish, publish / f"{APP_NAME}.deps.json", assets_path)
         verify_ikvm_runtime(publish, deps, rid)
-        configure_imagej_dialogs(publish, args, architecture)
+        configure_imagej_dialogs(publish, args, architecture, deps, assets_path)
 
         image = work / "image"
         app = image / "BioGTK.app"

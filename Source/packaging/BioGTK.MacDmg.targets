@@ -8,6 +8,8 @@
   <!-- Supply the native libraries for the selected Mac alongside the IKVM11 assemblies. -->
   <ItemGroup Condition="'$(RuntimeIdentifier)' == 'osx-arm64' Or '$(RuntimeIdentifier)' == 'osx-x64'">
     <PackageReference Include="IKVM.Image.runtime.$(RuntimeIdentifier)" Version="8.15.0" />
+    <!-- IKVM11 8.15.6 still uses the 8.15.0 native image but no longer includes this AWT bridge. -->
+    <PackageDownload Include="IKVM11" Version="[8.15.5]" Condition="'$(MSBuildProjectName)' == 'BioGTKApp'" />
   </ItemGroup>
   <ItemGroup Condition="'$(MSBuildProjectName)' == 'BioGTK' And '$(BioGTKMacBioLibProject)' != ''">
     <PackageReference Remove="BioLib" />
