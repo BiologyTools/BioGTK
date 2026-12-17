@@ -93,9 +93,15 @@ jobs:
           if ! /usr/bin/arch -x86_64 /usr/bin/true; then
             sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
           fi
-          brew install micromamba
+          # Use the pinned upstream binary to avoid Homebrew builds on Intel runners.
+          micromamba="$RUNNER_TEMP/micromamba-bin"
+          curl --fail --location --retry 3 --connect-timeout 15 --max-time 120 \
+            https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-osx-64 \
+            -o "$micromamba"
+          printf '%s  %s\n' 8421462a1ef1df9f7acd114f9e2a24c1332ce4f4e29f44465b4acb44e2755172 "$micromamba" | shasum -a 256 -c
+          chmod +x "$micromamba"
           # GTK 3.24.52 introduced Quartz dialog focus regressions.
-          micromamba create --yes --platform osx-64 --prefix "$RUNNER_TEMP/gtk-x64" \
+          "$micromamba" create --yes --platform osx-64 --prefix "$RUNNER_TEMP/gtk-x64" \
             --override-channels --channel conda-forge "gtk3=3.24.51" adwaita-icon-theme openslide
 
       - name: Build macOS DMG
