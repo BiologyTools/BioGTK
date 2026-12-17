@@ -23,11 +23,14 @@
 	  
     <PlatformTarget>AnyCPU</PlatformTarget>
     <PackageReleaseNotes>
-		Restores stack and whole-slide image opening on macOS and updates the Java 11 runtime used by the Windows and Linux packages.
-		- Bundles OpenSlide on Apple Silicon and Intel Macs to fix the Reading tiles hang on JPEG-compressed files.
-		- Restores OME-TIFF stack opening and keeps native Bio-Formats pyramid levels available for viewing.
-		- Corrects the byte order of 16-bit TIFF stacks and opens TIFFs with no image description.
-		- Keeps embedded ImageJ dialogs available in both macOS installers.
+		Undo &amp; Redo, Autosave, and Session Restoration
+		- Unsaved-change indicators that stay correct through Undo/Redo.
+		- Save / Discard / Cancel when closing edited images.
+		- Annotation autosave after changes, stored separately from source images.
+		- Recovery on startup after a crash.
+		- Session restoration for open images, Z/C/T position, zoom, and channel settings.
+		- Save / Discard / Cancel on image, tab, and application close.
+		- 30-second autosave and startup crash recovery.
 	</PackageReleaseNotes>
     <Authors>Erik Repo</Authors>
   </PropertyGroup>
@@ -471,7 +474,7 @@
 	  <PackageReference Include="BioFormats.NET6" Version="9.0.0">
 		  <Aliases>BioFormats</Aliases>
 	  </PackageReference>
-	  <PackageReference Include="BioLib" Version="4.4.0" />
+	  <PackageReference Include="BioLib" Version="4.4.1" />
     <PackageReference Include="Flurl" Version="4.0.0" />
     <PackageReference Include="Flurl.Http" Version="4.0.2" />
     <PackageReference Include="ManagedCuda.NETStandard" Version="9.1.300" />

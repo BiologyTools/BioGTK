@@ -74,6 +74,7 @@ namespace BioGTK
         public bool PreservePreviousFrameWhileIncomplete { get; set; } = false;
         public int TileFrameVersion { get; set; }
         internal Func<SKImage> GetPyramidPreview { get; set; }
+        internal System.Action RequestViewportRender { get; set; }
         private Action<byte[], int, int> _pendingWholeImageCapture;
 
         // Screen-space boundary of the image (in pixels from top-left).
@@ -181,7 +182,7 @@ void main()
             _pyramidPreviewTexture = 0;
             _uploadedPyramidPreview = null;
             _glInitialized = true;
-            Gtk.Application.Invoke((s, a) => App.viewer?.RequestDeferredRender());
+            Gtk.Application.Invoke((s, a) => RequestViewportRender?.Invoke());
         }
 
         private void OnResized(object sender, EventArgs e)
@@ -195,7 +196,7 @@ void main()
             InitializeSkia();
 
             NeedsRedraw = true;
-            Gtk.Application.Invoke((s, a) => App.viewer?.RequestDeferredRender());
+            Gtk.Application.Invoke((s, a) => RequestViewportRender?.Invoke());
         }
 
         // ============================================================================

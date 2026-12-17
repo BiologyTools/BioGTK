@@ -58,18 +58,4 @@ Download the `encoder-quant.onnx` and `decoder-quant.onnx` pair from the [SAM2 O
 
 ### Micro-SAM2
 
-BioGTK uses the SAM2.1-based microscopy checkpoints from [micro-sam 2](https://github.com/computational-cell-analytics/micro-sam/releases/tag/v2.0.1). Export the checkpoint once in a Python environment with `micro_sam` 2, PyTorch, ONNX, and ONNX Runtime installed. Python is only needed for export.
-
-```sh
-conda create -n biogtk-microsam2 -c conda-forge "micro_sam>=2,<3" python=3.12 onnx onnxruntime
-conda activate biogtk-microsam2
-python Source/ML/export_micro_sam2.py ./microsam2-models
-```
-
-For pip-based setup in an activated Python 3.12 environment, install with `python -m pip install micro-sam==2.0.1 onnx onnxruntime` and run the same export command.
-
-The exporter downloads the upstream `hvit_t_cells` microscopy model by default and checks the exported encoder and decoder against PyTorch. Use `--model` to select another supported Micro-SAM2 checkpoint. Keep both files from the same export.
-
-Copy `micro-sam2-encoder.onnx` and `micro-sam2-decoder.onnx` to the application directory alongside `BioGTK.dll`. For the packaged macOS application, put them directly in `~/Library/Application Support/BioGTK`. The older `micro-sam-encoder.onnx` and `micro-sam-decoder.onnx` models must be replaced with the new pair.
-
-Open a microscopy image and choose **Run Micro-SAM2**. Use the point or rectangle tool to prompt a mask on the current plane, or use automatic segmentation to sample a grid of points across the stack. **Run SAM Encode** refreshes the currently selected plane after editing it.
+See [Advanced setup](AdvancedSetup.md#micro-sam2) for the exporter and platform-specific model directories.

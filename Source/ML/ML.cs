@@ -280,6 +280,11 @@ namespace BioGTK.ML
             }
             public void RunONNX(BioImage b)
             {
+                if (b.isPyramidal)
+                {
+                    TiledOnnxMenu.RunInstalled(File, b);
+                    return;
+                }
                 BioImage bb = new BioImage("output.ome.tif");
                 if (b.Type != BioImage.ImageType.pyramidal)
                 {
@@ -357,8 +362,6 @@ namespace BioGTK.ML
                     DocumentChanges.Change(bb, DocumentChange.All);
                     Images.AddImage(bb);
                 }
-                else
-                    throw new NotImplementedException();
             }
             public void RunTorch(BioImage b)
             {
@@ -510,6 +513,13 @@ namespace BioGTK.ML
 
         public static void Run(string modelsName, BioImage image)
         {
+            if (image == null)
+                return;
+            if (image.isPyramidal && modelsName.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase))
+            {
+                TiledOnnxMenu.RunInstalled(modelsName, image);
+                return;
+            }
             bool loaded = false;
             foreach (var item in Models)
             {

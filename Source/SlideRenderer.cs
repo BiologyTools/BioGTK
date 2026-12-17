@@ -563,7 +563,7 @@ namespace BioGTK
                 if (LastRenderSkipped)
                 {
                     LastRenderSkipped = false;
-                    Gtk.Application.Invoke((s, a) => App.viewer?.RequestDeferredRender());
+                    Gtk.Application.Invoke((s, a) => _glArea.RequestViewportRender?.Invoke());
                 }
             }
         }
@@ -740,7 +740,7 @@ namespace BioGTK
                 if (renderVersion != _renderStateVersion)
                     return;
 
-                await RunOnGtkThreadAsync(() => App.viewer?.RequestDeferredRender())
+                await RunOnGtkThreadAsync(() => _glArea.RequestViewportRender?.Invoke())
                     .ConfigureAwait(false);
             }
             catch (Exception)
@@ -779,7 +779,6 @@ namespace BioGTK
             if (width <= 0 || height <= 0 || Interlocked.Exchange(ref _displayRangeProbeStarted, 1) != 0)
                 return;
 
-            var viewer = App.viewer;
             ushort displayMax = 0;
             try
             {
@@ -799,7 +798,7 @@ namespace BioGTK
                 {
                     // The latest plane may have skipped sampling while this one
                     // was still reading. Let it retry with the gate released.
-                    viewer?.RequestDeferredRender();
+                    _glArea.RequestViewportRender?.Invoke();
                     return;
                 }
                 if (displayMax == 0)
@@ -811,7 +810,7 @@ namespace BioGTK
                 if (rangeChanged)
                 {
                     ClearCache(resetLevel: false, cancelActiveFetches: false);
-                    viewer?.RequestDeferredRender();
+                    _glArea.RequestViewportRender?.Invoke();
                 }
                 _displayRangeSeedLevel = seedLevel;
                 _glArea.RequestRedraw();

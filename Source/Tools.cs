@@ -1404,7 +1404,7 @@ namespace BioGTK
         private double panStartY;
 
         private PointD initialPanOrigin;
-        private double initialPanScale;
+        private SizeF initialStackPanScale;
 
         // Velocity (world units / second)
         private PointD panVelocity;
@@ -1433,9 +1433,7 @@ namespace BioGTK
             currentTool = GetTool(Tool.Type.pan);
             panStartX = buts.Event.X;
             panStartY = buts.Event.Y;
-            initialPanScale = ImageView.SelectedImage.isPyramidal
-                ? App.viewer.Resolution
-                : App.viewer.Scale.Width;
+            initialStackPanScale = App.viewer.Scale;
 
             if (ImageView.SelectedImage.isPyramidal)
             {
@@ -1482,9 +1480,8 @@ namespace BioGTK
             {
                 // Non-pyramidal: convert screen pixels back into world units so
                 // a 1 px drag produces a 1 px screen move at the current zoom.
-                double scale = Math.Max(initialPanScale, double.Epsilon);
-                double deltaX = dx / (App.viewer.PxWmicron * scale);
-                double deltaY = dy / (App.viewer.PxHmicron * scale);
+                double deltaX = dx / Math.Max(double.Epsilon, App.viewer.PxWmicron * initialStackPanScale.Width);
+                double deltaY = dy / Math.Max(double.Epsilon, App.viewer.PxHmicron * initialStackPanScale.Height);
                 App.viewer.Origin = new PointD(
                     initialPanOrigin.X + deltaX,
                     initialPanOrigin.Y + deltaY);

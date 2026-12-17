@@ -64,8 +64,10 @@ namespace BioGTK
             App.nodeView = this;
             App.Initialize();
             SetupHandlers();
+            var menuBar = (MenuBar)builder.GetObject("menuBar");
+            WorkspaceRecovery.AddMenu(menuBar, this, includeDocumentActions: false);
             var run = new MenuItem("Run");
-            ((MenuBar)builder.GetObject("menuBar")).Insert(run, 1);
+            menuBar.Insert(run, 1);
             RecordingMenu.AddGuiTo(run, this);
             run.Show();
             Console.WriteLine("Parsing arguments.");

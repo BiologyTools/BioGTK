@@ -82,7 +82,9 @@ namespace BioGTK
                     throw new InvalidOperationException("This image is already open with unsaved changes; its current work was kept.");
             }).ConfigureAwait(false);
             if (existing != null) return existing;
-            var image = await BioImage.OpenFile(source, series, false, false, false, 0, 0, 800, 600).ConfigureAwait(false)
+            var image = await (CziSeries.IsCzi(source)
+                ? CziSeries.OpenImageAsync(source, series)
+                : BioImage.OpenFile(source, series, false, false, false, 0, 0, 800, 600)).ConfigureAwait(false)
                 ?? throw new IOException("The image reader returned no image.");
             try
             {
@@ -344,6 +346,8 @@ namespace BioGTK
             file = ZarrSource.Resolve(file);
             if (IsZarrLikeSource(file))
                 return await OpenZarrImagesAsync(file);
+            if (CziSeries.IsCzi(file))
+                return await CziSeries.OpenAsync(file, openAllSeries);
 
             // The normal Open commands should display the selected image as soon as its
             // first (root) series is ready.  Bio-Formats exposes a pyramid's native
@@ -717,6 +721,7 @@ namespace BioGTK
             Plugins.Initialize();
             ML.ML.Initialize();
             ML.PixelClassifierMenu.AddTo(runMenu, this);
+            ML.TiledOnnxMenu.AddTo(runMenu, this);
             RecordingMenu.AddTo(runMenu, this, "Recordings", App.Automation.Recordings.GetNames, App.Automation.RunSavedRecordingAsync);
             RecordingMenu.AddGuiTo(runMenu, this);
             AIMenu.ShowAll();

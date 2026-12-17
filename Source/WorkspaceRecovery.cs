@@ -104,19 +104,23 @@ internal static class WorkspaceRecovery
         if (App.roiManager != null) App.roiManager.Sensitive = ImageView.SelectedImage is not { } image || !DocumentChanges.IsSaving(image);
     }
 
-    internal static void AddMenu(MenuBar menuBar, Window owner)
+    internal static void AddMenu(MenuBar menuBar, Window owner, bool includeDocumentActions = true)
     {
         if (menuBar.Children.FirstOrDefault() is not MenuItem { Submenu: Menu menu }) return;
-        var save = new MenuItem("Save changes…");
-        var annotations = new MenuItem("Save annotations…");
-        var open = new MenuItem("Open annotations…");
-        var restore = new MenuItem("Restore previous session…");
-        save.Activated += async (_, _) => { if (ImageView.SelectedImage is { } image) await SaveAsync(image, owner); };
-        annotations.Activated += async (_, _) => { if (ImageView.SelectedImage is { } image) await SaveAnnotationsAsync(image, owner); };
-        open.Activated += async (_, _) => await OpenAnnotationsAsync(owner);
-        restore.Activated += async (_, _) => await OfferRestoreAsync(owner);
         menu.Append(new SeparatorMenuItem());
-        foreach (var item in new[] { save, annotations, open, restore }) menu.Append(item);
+        if (includeDocumentActions)
+        {
+            var save = new MenuItem("Save changes…");
+            var annotations = new MenuItem("Save annotations…");
+            var open = new MenuItem("Open annotations…");
+            save.Activated += async (_, _) => { if (ImageView.SelectedImage is { } image) await SaveAsync(image, owner); };
+            annotations.Activated += async (_, _) => { if (ImageView.SelectedImage is { } image) await SaveAnnotationsAsync(image, owner); };
+            open.Activated += async (_, _) => await OpenAnnotationsAsync(owner);
+            foreach (var item in new[] { save, annotations, open }) menu.Append(item);
+        }
+        var restore = new MenuItem("Restore previous session…");
+        restore.Activated += async (_, _) => await OfferRestoreAsync(owner, showWhenUnavailable: true);
+        menu.Append(restore);
         menu.ShowAll();
     }
 
@@ -427,7 +431,7 @@ internal static class WorkspaceRecovery
     }
     private static bool Exists(string path) => File.Exists(path) || Directory.Exists(path);
 
-    internal static async Task OfferRestoreAsync(Window owner)
+    internal static async Task OfferRestoreAsync(Window owner, bool showWhenUnavailable = false)
     {
         await GtkThread();
         if (restoring) return;
@@ -439,7 +443,17 @@ internal static class WorkspaceRecovery
                 try { candidates.Add((path, WorkspaceStore.Read(path))); }
                 catch (Exception error) { Console.Error.WriteLine($"Unable to read session: {error.Message}"); }
             var candidate = WorkspaceStore.SelectCandidate(candidates);
-            if (candidate.Session == null || candidate.Session.Images.Length == 0) return;
+            if (candidate.Session == null || candidate.Session.Images.Length == 0)
+            {
+                if (showWhenUnavailable)
+                {
+                    using var unavailable = new MessageDialog(owner, DialogFlags.Modal, MessageType.Info,
+                        ButtonsType.Close, "There is no previous session available to restore.");
+                    unavailable.Title = "Restore session";
+                    unavailable.Run();
+                }
+                return;
+            }
             using var dialog = new MessageDialog(owner, DialogFlags.Modal, MessageType.Question, ButtonsType.None,
                 candidate.Session.CleanExit ? "Restore the previous session ({0} images)?" : "Recover the interrupted session ({0} images)?",
                 candidate.Session.Images.Length);
@@ -458,7 +472,13 @@ internal static class WorkspaceRecovery
             { File.Move(candidate.Path, candidate.Path + ".dismissed", overwrite: true); return; }
             var errors = new List<string>();
             ImageView? activeViewer = null;
-            var targetTabs = App.tabsView;
+            var openTabs = Window.ListToplevels().OfType<TabsView>().ToArray();
+            var targetTabs = openTabs.FirstOrDefault(tabs => ReferenceEquals(tabs, owner))
+                ?? openTabs.FirstOrDefault(tabs => ReferenceEquals(tabs, App.tabsView))
+                ?? openTabs.FirstOrDefault(tabs => tabs.Visible)
+                ?? TabsView.Create();
+            App.tabsView = targetTabs;
+            targetTabs.Present();
             var groups = new Dictionary<int, ImageView>();
             var restoredViews = new List<Task>();
             foreach (var item in candidate.Session.Images.OrderBy(i => i.Group).ThenBy(i => i.Index))
@@ -508,7 +528,13 @@ internal static class WorkspaceRecovery
             await Task.WhenAll(restoredViews);
             await TabsView.InvokeOnGtkThreadAsync(() =>
             {
-                if (activeViewer != null) activeViewer.OwnerTabs?.SelectAutomationViewer(activeViewer);
+                var selectedViewer = activeViewer ?? groups.Values.FirstOrDefault();
+                if (selectedViewer?.OwnerTabs is { } selectedTabs)
+                {
+                    selectedTabs.Show();
+                    selectedTabs.SelectAutomationViewer(selectedViewer);
+                }
+                App.nodeView?.UpdateItems();
                 RefreshIndicators();
                 App.roiManager?.RefreshAfterHistory();
             });

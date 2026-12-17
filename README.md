@@ -29,7 +29,7 @@ A .NET application & library for editing & annotating various microscopy image f
 
 - Exporting ROI's from each OME image in a folder of images to CSV.
 
-- Interactive and automatic segmentation with [Segment Anything 2](https://github.com/facebookresearch/sam2) or [Micro-SAM2](https://github.com/computational-cell-analytics/micro-sam/releases/tag/v2.0.1) for microscopy. See [model setup](BUILDING.md#setting-up-segmentation-models) for the ONNX files.
+- Interactive and automatic segmentation with [Segment Anything 2](https://github.com/facebookresearch/sam2) or [Micro-SAM2](https://github.com/computational-cell-analytics/micro-sam/releases/tag/v2.0.1) for microscopy. [SAM2 setup](BUILDING.md#segment-anything-2) · [Micro-SAM2 setup](AdvancedSetup.md#micro-sam2)
 
 ## Dependencies
 - [BioFormats.NET8](https://github.com/BiologyTools/BioFormatsNET8) [GPL3](https://www.gnu.org/licenses/gpl-3.0.en.html)
@@ -92,6 +92,7 @@ On Linux Wayland, place the pointer at the recording’s starting point during t
 ## Models
 - Save models into "StartupPath/Models" supports [BioImage.IO](https://bioimage.io/) models.
 - Supports ONNX (".onnx") and PyTorch models (".pt"). For PyTorch models include the ".yaml" metadata file with the same name as the model file in the models folder.
+- Follow the [advanced setup guide](AdvancedSetup.md#micro-sam2) to export and install the Micro-SAM2 model pair.
 
 ## macOS Installation
 
@@ -102,7 +103,7 @@ The DMG includes .NET 10, GTK 3, and the application's packaged runtime dependen
 4. If MacOS blocks the first launch because the developer cannot be verified, open **System Settings > Privacy & Security**, select **Open Anyway** for BioGTK, and confirm **Open**. [Apple's first-launch instructions](https://support.apple.com/en-us/102445)
 5. If MacOS still won't let the BioGTK to launch, then run this in terminal: '''xattr -dr com.apple.quarantine /Applications/BioGTK.app'''
 
-Scripts, functions, tools, plugins, and models are stored under `~/Library/Application Support/BioGTK`. For SAM2 and Micro-SAM2 segmentation, follow the model setup instructions. ONNX Runtime and TorchSharp model execution in the current macOS packages is available on Apple Silicon. [Segmentation model setup](BUILDING.md#setting-up-segmentation-models)
+Scripts, functions, tools, plugins, and models are stored under `~/Library/Application Support/BioGTK`. The packaged ONNX and TorchSharp runtimes for macOS require Apple Silicon. [SAM2 setup](BUILDING.md#segment-anything-2) · [Micro-SAM2 setup](AdvancedSetup.md#micro-sam2)
 DMGs built by GitHub Actions are also available in the **Artifacts** section of a successful **Build macOS DMG** run. [DMG workflow](https://github.com/BiologyTools/BioGTK/actions/workflows/build-macos-dmg.yml)
 
 ## Windows Installation

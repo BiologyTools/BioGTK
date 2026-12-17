@@ -29,6 +29,31 @@ namespace BioGTK
         /// <summary> Used to load in the glade file resource as a window. </summary>
         private Builder _builder;
         private static readonly HashSet<ImageView> openViewers = new HashSet<ImageView>(ReferenceEqualityComparer.Instance);
+        private const byte maskOverlayAlpha = 96;
+        private (BioImage Image, ROI Roi, SKImage Raster)? onnxPreview;
+
+        internal void SetOnnxPreview(BioImage image, ROI mask = null)
+        {
+            onnxPreview?.Raster.Dispose();
+            onnxPreview = null;
+            if (_destroyRequested || _viewerCleanupDone || !Images.Contains(image))
+                return;
+            if (mask != null)
+                onnxPreview = (image, mask, MaskToSKImage(mask.roiMask, mask.fillColor, maskOverlayAlpha));
+            View?.QueueDraw();
+            glArea?.RequestRedraw();
+        }
+
+        internal void ShowOnnxMaskAnnotations(int channel)
+        {
+            ShowROIs = true;
+            ShowMasks = true;
+            if (channel == 0) showRROIs = true;
+            if (channel == 1) showGROIs = true;
+            if (channel == 2) showBROIs = true;
+            UpdateRoiMenuState();
+        }
+
         internal static void RefreshAnnotationHistory(BioImage image, bool pixelsChanged = false)
         {
             var active = App.viewer;
@@ -204,15 +229,16 @@ namespace BioGTK
 
         private void PreparePyramidalCoordinateRender(bool channelChanged)
         {
-            if (SelectedImage?.isPyramidal != true)
+            var image = CurrentImage;
+            if (image?.isPyramidal != true)
                 return;
 
             slideRenderer?.InvalidateCoordinate(channelChanged);
             sKSlideRenderer?.InvalidateRenderState();
-            SelectedImage.InvalidateTileCache();
+            image.InvalidateTileCache();
             sKSlideRenderer?.ClearCache();
             if (channelChanged)
-                SelectedImage.ZarrDisplayMax = 0;
+                image.ZarrDisplayMax = 0;
         }
 
         private void RequestViewportRefresh(bool scheduleIdleRetry = true)
@@ -250,9 +276,7 @@ namespace BioGTK
         /// @return The Coordinate property of the SelectedImage object.
         public ZCT GetCoordinate()
         {
-            if (SelectedImage == null)
-                return new ZCT();
-            return SelectedImage.Coordinate;
+            return CurrentImage?.Coordinate ?? new ZCT();
         }
 
         private bool TrySelectVisibleMaskAt(double worldX, double worldY, bool ctrlHeld)
@@ -517,9 +541,10 @@ namespace BioGTK
         {
             get
             {
-                if (SelectedImage == null)
+                var image = CurrentImage;
+                if (image == null)
                     return 1;
-                if (SelectedImage.Type == BioImage.ImageType.pyramidal)
+                if (image.Type == BioImage.ImageType.pyramidal)
                     if (openSlide)
                     {
                         if (_openSlideBase?.Schema?.Resolutions != null && _openSlideBase.Schema.Resolutions.Count > 0)
@@ -550,9 +575,10 @@ namespace BioGTK
         {
             get
             {
-                if (SelectedImage == null)
+                var image = CurrentImage;
+                if (image == null)
                     return 1;
-                if (SelectedImage.Type == BioImage.ImageType.pyramidal)
+                if (image.Type == BioImage.ImageType.pyramidal)
                     if (openSlide)
                     {
                         if (_openSlideBase?.Schema?.Resolutions != null && _openSlideBase.Schema.Resolutions.Count > 0)
@@ -611,12 +637,11 @@ namespace BioGTK
             set
             {
                 if (value >= 0 && value < Images.Count)
-                {
                     selectedIndex = value;
-                    Images[selectedIndex] = SelectedImage;
-                }
             }
         }
+        // Paint and loader callbacks can run while a different viewer has focus.
+        private BioImage CurrentImage => Images.Count > 0 && SelectedIndex >= 0 ? Images[SelectedIndex] : null;
         Menu imagesMenu;
         public static List<ROI> selectedAnnotations
         {
@@ -859,7 +884,10 @@ namespace BioGTK
             else
             {
                 if (View is SlideGLArea slideGlArea)
+                {
                     slideGlArea.GetPyramidPreview = GetPyramidPreview;
+                    slideGlArea.RequestViewportRender = RequestDeferredRender;
+                }
 
                 // Set the source based on image type
                 if (slideRenderer != null && im.OpenSlideBase != null)
@@ -907,7 +935,7 @@ namespace BioGTK
                     Maximize();
                     _maximizeOnFirstShow = false;
                 }
-                if (SelectedImage != null)
+                if (CurrentImage != null)
                     GoToImage(SelectedIndex);
             });
 
@@ -1013,10 +1041,13 @@ namespace BioGTK
                         using (new SKAutoCanvasRestore(canvas, true))
                         {
                             List<ROI> rois = BuildRenderableRois(im);
-                            RectangleD rp = ToScreenSpace(new RectangleD(im.StageSizeX * im.PhysicalSizeX, im.StageSizeX * im.PhysicalSizeY, im.SizeX * im.PhysicalSizeX, im.SizeY * im.PhysicalSizeY));
                             if (!im.isPyramidal)
+                            {
+                                var rp = ToScreenRectForImage(im, im.StageSizeX * im.PhysicalSizeX,
+                                    im.StageSizeX * im.PhysicalSizeY, im.SizeX * im.PhysicalSizeX, im.SizeY * im.PhysicalSizeY);
                                 canvas.DrawImage(SKImages[i], ToRectangle((float)rp.X, (float)rp.Y, (float)rp.W, (float)rp.H), paint);
-                            if (rois.Count > 0)
+                            }
+                            if (rois.Count > 0 || ReferenceEquals(onnxPreview?.Image, im))
                                 RenderSkiaAnnotations(canvas, width, height, im);
                         }
                         i++;
@@ -1142,7 +1173,6 @@ namespace BioGTK
                                 RectangleD p = ToScreenRectForImage(im, maskBounds.X, maskBounds.Y, maskBounds.W, maskBounds.H);
                                 if (!IsScreenRectVisible(p, width, height))
                                     continue;
-                                const byte maskOverlayAlpha = 96;
                                 using SKImage sim = MaskToSKImage(an.roiMask, Color.FromArgb(maskOverlayAlpha, an.fillColor.R, an.fillColor.G, an.fillColor.B), maskOverlayAlpha);
                                 canvas.DrawImage(sim, ToRectangle((float)p.X, (float)p.Y, (float)p.W, (float)p.H), paint);
                                 continue;
@@ -1287,6 +1317,13 @@ namespace BioGTK
                         canvas.DrawRect(ToRectangle((float)p.X, (float)p.Y, (float)p.W, (float)p.H), paint);
                     }
                 }
+                if (onnxPreview is { } preview && ReferenceEquals(preview.Image, im) && preview.Roi.coord == co)
+                {
+                    var bounds = ViewerSpatialCalibration.MaskDisplayBounds(im, preview.Roi);
+                    var rect = ToScreenRectForImage(im, bounds.X, bounds.Y, bounds.W, bounds.H);
+                    if (IsScreenRectVisible(rect, width, height))
+                        canvas.DrawImage(preview.Raster, ToRectangle((float)rect.X, (float)rect.Y, (float)rect.W, (float)rect.H));
+                }
                 canvas.Restore();
                 SKImageInfo inf = new SKImageInfo(width, height);
                 // Plugin rendering hook
@@ -1418,6 +1455,8 @@ namespace BioGTK
                 return;
 
             _viewerCleanupDone = true;
+            onnxPreview?.Raster.Dispose();
+            onnxPreview = null;
             zarrLabelLoads.Close();
             StopTimePlayback();
             cachedTimingImage = null;
@@ -1586,11 +1625,11 @@ namespace BioGTK
         }
         private void DoRender()
         {
-            if (_viewerCleanupDone)
+            var image = CurrentImage;
+            if (_viewerCleanupDone || image?.isPyramidal != true)
                 return;
-            if (SelectedImage?.isPyramidal != true) return;
 
-            EnsureOverviewCurrent();
+            EnsureOverviewCurrent(image);
             if (MacOS)
             {
                 AForge.Size s;
@@ -1600,9 +1639,9 @@ namespace BioGTK
                     s = new AForge.Size(View.AllocatedWidth, View.AllocatedHeight);
 
                 _ = sKSlideRenderer?.UpdateViewAsync(
-                    PyramidalOrigin,
-                    Resolution,
-                    GetCoordinate(),
+                    image.PyramidalOrigin,
+                    image.Resolution,
+                    image.Coordinate,
                     s.Width,
                     s.Height
                 );
@@ -1612,11 +1651,11 @@ namespace BioGTK
                 if (View.AllocatedWidth > 1 && View.AllocatedHeight > 1)
                 {
                     _ = slideRenderer?.UpdateViewAsync(
-                        PyramidalOrigin,
+                        image.PyramidalOrigin,
                         View.AllocatedWidth,
                         View.AllocatedHeight,
-                        Resolution,
-                        GetCoordinate()
+                        image.Resolution,
+                        image.Coordinate
                     );
                 }
             }
@@ -1625,7 +1664,8 @@ namespace BioGTK
         #endregion
         private void DrawOverview(SKCanvas canvas)
         {
-            if (SelectedImage?.isPyramidal != true || !ShowOverview)
+            var image = CurrentImage;
+            if (image?.isPyramidal != true || !ShowOverview)
                 return;
 
             var preview = GetPyramidPreview();
@@ -1634,17 +1674,14 @@ namespace BioGTK
                 canvas.DrawImage(preview, SKRect.Create(overview.Width, overview.Height), SKSamplingOptions.Default);
             paint.Style = SKPaintStyle.Stroke;
             canvas.DrawRect(0, 0, overview.Width, overview.Height, paint);
-            DrawViewportRectangle(canvas, paint);
+            DrawViewportRectangle(canvas, paint, image);
         }
 
-        private void DrawViewportRectangle(SKCanvas canvas, SKPaint paint)
+        private void DrawViewportRectangle(SKCanvas canvas, SKPaint paint, BioImage image)
         {
-            if (SelectedImage == null || !SelectedImage.isPyramidal || !ShowOverview)
-                return;
-
             try
             {
-                TryGetPyramidalViewerBounds(SelectedImage, out double imageMinX, out double imageMinY, out double imageMaxX, out double imageMaxY);
+                TryGetPyramidalViewerBounds(image, out double imageMinX, out double imageMinY, out double imageMaxX, out double imageMaxY);
                 double imageWorldW = imageMaxX - imageMinX;
                 double imageWorldH = imageMaxY - imageMinY;
 
@@ -1654,10 +1691,10 @@ namespace BioGTK
                 // The overview bitmap is a scaled representation of the full image,
                 // so the viewport rectangle must be mapped in the same world-space
                 // units that GoToImage and the zoom/pan logic use.
-                double visibleLeft = PyramidalOrigin.X;
-                double visibleTop = PyramidalOrigin.Y;
-                double visibleRight = visibleLeft + (View.AllocatedWidth * Resolution);
-                double visibleBottom = visibleTop + (View.AllocatedHeight * Resolution);
+                double visibleLeft = image.PyramidalOrigin.X;
+                double visibleTop = image.PyramidalOrigin.Y;
+                double visibleRight = visibleLeft + (View.AllocatedWidth * image.Resolution);
+                double visibleBottom = visibleTop + (View.AllocatedHeight * image.Resolution);
 
                 paint.Color = SKColors.Yellow;
                 if (visibleLeft <= imageMinX &&
@@ -1944,19 +1981,20 @@ namespace BioGTK
         /// </summary>
         public void RefreshPyramidalTiles()
         {
-            if (SelectedImage?.isPyramidal != true)
+            var image = CurrentImage;
+            if (image?.isPyramidal != true)
                 return;
 
             // Threshold/channel edits invalidate pixels. Let BioLib reads without
             // transport cancellation drain and discard them by render version.
             slideRenderer?.InvalidateRenderState(cancelActiveFetches: false);
             sKSlideRenderer?.InvalidateRenderState();
-            SelectedImage.InvalidateTileCache();
+            image.InvalidateTileCache();
             slideRenderer?.ClearCache(resetLevel: false, cancelActiveFetches: false);
             sKSlideRenderer?.ClearCache();
-            SelectedImage.ZarrDisplayMax = 0;
+            image.ZarrDisplayMax = 0;
             InvalidateOverview();
-            BioLib.Recorder.Record(BioLib.Recorder.GetCurrentMethodInfo(), false, SelectedImage?.file ?? string.Empty);
+            BioLib.Recorder.Record(BioLib.Recorder.GetCurrentMethodInfo(), false, image.file);
         }
 
         public Task<bool> PopulateSelectedZarrStatisticsAsync()
@@ -1997,14 +2035,14 @@ namespace BioGTK
             _overviewCancellation?.Dispose();
             _overviewCancellation = null;
             _overviewState = null;
+            overview = default;
             (View as SlideGLArea)?.DiscardPyramidPreview();
             overviewImage?.Dispose();
             overviewImage = null;
         }
 
-        private void EnsureOverviewCurrent()
+        private void EnsureOverviewCurrent(BioImage image)
         {
-            var image = SelectedImage;
             if (_viewerCleanupDone || image?.isPyramidal != true)
                 return;
 
@@ -2015,14 +2053,15 @@ namespace BioGTK
 
         private SKImage GetPyramidPreview()
         {
-            if (_viewerCleanupDone || SelectedImage?.isPyramidal != true)
+            var image = CurrentImage;
+            if (_viewerCleanupDone || image?.isPyramidal != true)
                 return null;
 
-            EnsureOverviewCurrent();
+            EnsureOverviewCurrent(image);
             return overviewImage;
         }
-        public int? MacroResolution { get { return SelectedImage.MacroResolution; } }
-        public int? LabelResolution { get { return SelectedImage.LabelResolution; } }
+        public int? MacroResolution => CurrentImage?.MacroResolution;
+        public int? LabelResolution => CurrentImage?.LabelResolution;
 
         /// <summary>
         /// Loads a low-resolution image for both the viewport and the overview.
@@ -2045,11 +2084,11 @@ namespace BioGTK
                     using (sourceBitmap)
                     {
                         if (ct.IsCancellationRequested || _viewerCleanupDone ||
-                            !ReferenceEquals(state.Image, SelectedImage))
+                            !ReferenceEquals(state.Image, CurrentImage))
                             return;
                         if (GetOverviewState(state.Image) != state)
                         {
-                            EnsureOverviewCurrent();
+                            EnsureOverviewCurrent(state.Image);
                             return;
                         }
                         if (sourceBitmap == null)
@@ -2081,7 +2120,7 @@ namespace BioGTK
         }
 
         // Returns (bitmap, srcW, srcH), or (null, 0, 0) on failure.
-        private async Task<(Bitmap bitmap, int w, int h)> FetchPreviewBitmap(OverviewState state, CancellationToken ct)
+        private static async Task<(Bitmap bitmap, int w, int h)> FetchPreviewBitmap(OverviewState state, CancellationToken ct)
         {
             BioImage image = state.Image;
             ZCT coordinate = state.Coordinate;
@@ -2269,7 +2308,7 @@ namespace BioGTK
             return new Bitmap(width, height, AForge.PixelFormat.Format32bppArgb, bytes, new ZCT(), "");
         }
 
-        private int FindOverviewLevel(BioImage image, int overviewSize)
+        private static int FindOverviewLevel(BioImage image, int overviewSize)
         {
             // Exclude macro/label thumbnail levels so the overview shows tissue, not a slide label.
             int maxLevel = image.MacroResolution.HasValue
@@ -2614,14 +2653,14 @@ namespace BioGTK
 
         private void EnsureInitialPyramidalRender()
         {
-            if (_initialPyramidalRenderQueued || SelectedImage?.isPyramidal != true)
+            if (_initialPyramidalRenderQueued || CurrentImage?.isPyramidal != true)
                 return;
 
             _initialPyramidalRenderQueued = true;
             int attempts = 0;
             GLib.Timeout.Add(75, () =>
             {
-                if (SelectedImage?.isPyramidal != true)
+                if (_viewerCleanupDone || CurrentImage?.isPyramidal != true)
                     return false;
 
                 bool hasRenderedImage = MacOS
@@ -2710,16 +2749,17 @@ namespace BioGTK
                 var canvas = e.Surface.Canvas;
                 var width = e.Info.Width;
                 var height = e.Info.Height;
-                if (SelectedImage?.isPyramidal == true && sKSlideRenderer != null)
+                var image = CurrentImage;
+                if (image?.isPyramidal == true && sKSlideRenderer != null)
                 {
                     canvas.Clear(SKColors.Black);
                     var preview = GetPyramidPreview();
                     if (preview != null)
                     {
-                        TryGetPyramidalViewerBounds(SelectedImage, out double minX, out double minY, out double maxX, out double maxY);
-                        double scaleX = width / (Math.Max(1, View.AllocatedWidth) * Resolution);
-                        double scaleY = height / (Math.Max(1, View.AllocatedHeight) * Resolution);
-                        PointD origin = PyramidalOrigin;
+                        TryGetPyramidalViewerBounds(image, out double minX, out double minY, out double maxX, out double maxY);
+                        double scaleX = width / (Math.Max(1, View.AllocatedWidth) * image.Resolution);
+                        double scaleY = height / (Math.Max(1, View.AllocatedHeight) * image.Resolution);
+                        PointD origin = image.PyramidalOrigin;
                         var bounds = new SKRect(
                             (float)((minX - origin.X) * scaleX), (float)((minY - origin.Y) * scaleY),
                             (float)((maxX - origin.X) * scaleX), (float)((maxY - origin.Y) * scaleY));
@@ -2727,7 +2767,7 @@ namespace BioGTK
                     }
                     if (preview == null || sKSlideRenderer.HasCurrentViewport)
                         sKSlideRenderer.DrawToCanvas(canvas, width, height);
-                    RenderSkiaAnnotations(canvas, width, height, SelectedImage);
+                    RenderSkiaAnnotations(canvas, width, height, image);
                     DrawOverview(canvas);
                 }
                 else
@@ -3494,10 +3534,11 @@ namespace BioGTK
 
         private void RefreshDisplayState(bool invalidatePyramidalTiles = false)
         {
-            if (SelectedImage == null)
+            var image = CurrentImage;
+            if (image == null)
                 return;
 
-            if (invalidatePyramidalTiles && SelectedImage.isPyramidal)
+            if (invalidatePyramidalTiles && image.isPyramidal)
             {
                 RefreshPyramidalTiles();
                 UpdateView();
@@ -3513,10 +3554,11 @@ namespace BioGTK
 
         private void PictureBox_SizeAllocated(object o, SizeAllocatedArgs args)
         {
-            if (SelectedImage == null) return;
+            var image = CurrentImage;
+            if (image == null) return;
 
-            int newW = MacOS ? View.AllocatedWidth  : (SelectedImage.isPyramidal ? View.AllocatedWidth  : View.AllocatedWidth);
-            int newH = MacOS ? View.AllocatedHeight : (SelectedImage.isPyramidal ? View.AllocatedHeight : View.AllocatedHeight);
+            int newW = View.AllocatedWidth;
+            int newH = View.AllocatedHeight;
 
             // Ignore trivial/degenerate sizes that GTK emits before the window is realized.
             if (newW <= 1 || newH <= 1) return;
@@ -3525,9 +3567,9 @@ namespace BioGTK
             _lastAllocatedWidth  = newW;
             _lastAllocatedHeight = newH;
 
-            if (SelectedImage.isPyramidal)
+            if (image.isPyramidal)
             {
-                SelectedImage.PyramidalSize = new AForge.Size(newW, newH);
+                image.PyramidalSize = new AForge.Size(newW, newH);
                 UpdateScrollBars();
 
                 // The first reliable moment we know the actual drawable size is
@@ -3539,7 +3581,7 @@ namespace BioGTK
                     initrend = true;
                     GLib.Idle.Add(() =>
                     {
-                        if (SelectedImage?.isPyramidal != true || View == null ||
+                        if (_viewerCleanupDone || !ReferenceEquals(image, CurrentImage) || View == null ||
                             View.AllocatedWidth <= 1 || View.AllocatedHeight <= 1)
                             return false;
 
@@ -3808,6 +3850,7 @@ namespace BioGTK
             }
 
             ForceNavigationRefresh();
+            UpdateStatus();
             return true;
         }
 
@@ -3902,7 +3945,8 @@ namespace BioGTK
         }
         private void UpdateScrollBars()
         {
-            if (SelectedImage.isPyramidal)
+            var image = CurrentImage;
+            if (image?.isPyramidal == true)
             {
                 // On macOS, panning is handled entirely by the pan tool (mouse drag).
                 // The scrollbars use current-level pixel units but PyramidalOrigin is stored in
@@ -3926,7 +3970,7 @@ namespace BioGTK
                 var hAdj = hScroll.Adjustment;
                 var vAdj = vScroll.Adjustment;
 
-                TryGetPyramidalViewerBounds(SelectedImage, out double imageMinX, out double imageMinY, out double imageMaxX, out double imageMaxY);
+                TryGetPyramidalViewerBounds(image, out double imageMinX, out double imageMinY, out double imageMaxX, out double imageMaxY);
 
                 hAdj.Lower = imageMinX;
                 hAdj.Upper = imageMaxX;
@@ -4161,14 +4205,7 @@ namespace BioGTK
         }
         public static BioImage SelectedImage
         {
-            get
-            {
-                if (App.viewer == null)
-                    return null;
-                if (App.viewer.Images.Count == 0)
-                    return null;
-                return App.viewer.Images[App.viewer.SelectedIndex];
-            }
+            get => App.viewer?.CurrentImage;
             set
             {
                 if (value == null)
@@ -4243,18 +4280,16 @@ namespace BioGTK
             get { return origin; }
             set
             {
-                bool navigated = AllowNavigation;
-                if (navigated)
-                    origin = value;
-                if (View != null)
-                {
-                    UpdateImages();
-                    if (!MacOS)
-                        glArea?.RequestRedraw();
-                    else
-                        View.QueueDraw();
-                }
-                if (navigated && SelectedImage?.isPyramidal == false)
+                if (!AllowNavigation)
+                    return;
+
+                origin = value;
+                if (_suppressViewUpdates)
+                    return;
+
+                // Stack panning changes the draw transform. Reuse the cached pixels.
+                RequestViewportRefresh(scheduleIdleRetry: false);
+                if (CurrentImage?.isPyramidal == false)
                     CaptureAutomationViewport();
             }
         }
@@ -4276,23 +4311,21 @@ namespace BioGTK
         /* Setting the origin of a pyramidal image. */
         public PointD PyramidalOrigin
         {
-            get
-            {
-                return SelectedImage.PyramidalOrigin;
-            }
+            get => CurrentImage?.PyramidalOrigin ?? default;
             set
             {
-                if (!AllowNavigation)
+                var image = CurrentImage;
+                if (!AllowNavigation || image == null)
                     return;
-                SelectedImage.PyramidalOrigin = value;
+                image.PyramidalOrigin = value;
                 if (!MacOS)
                 {
                     double viewWorldW = Math.Max(1, View?.AllocatedWidth ?? 1) * Resolution;
                     double viewWorldH = Math.Max(1, View?.AllocatedHeight ?? 1) * Resolution;
                     double worldRangeX = Math.Max(0, hScroll.Adjustment.Upper - hScroll.Adjustment.Lower);
                     double worldRangeY = Math.Max(0, vScroll.Adjustment.Upper - vScroll.Adjustment.Lower);
-                    bool canPanX = SelectedImage?.isPyramidal == true && worldRangeX > viewWorldW;
-                    bool canPanY = SelectedImage?.isPyramidal == true && worldRangeY > viewWorldH;
+                    bool canPanX = image.isPyramidal && worldRangeX > viewWorldW;
+                    bool canPanY = image.isPyramidal && worldRangeY > viewWorldH;
 
                     double maxX = Math.Max(hScroll.Adjustment.Lower, hScroll.Adjustment.Upper - hScroll.Adjustment.PageSize);
                     double maxY = Math.Max(vScroll.Adjustment.Lower, vScroll.Adjustment.Upper - vScroll.Adjustment.PageSize);
@@ -4313,7 +4346,7 @@ namespace BioGTK
                 if (_suppressViewUpdates)
                     return;
 
-                if (SelectedImage?.isPyramidal == true)
+                if (image.isPyramidal)
                 {
                     // Pan and zoom only change which part of the same image is
                     // visible. In-flight tiles remain valid cache entries, so do
@@ -4371,17 +4404,17 @@ namespace BioGTK
         {
             get
             {
-                if (!SelectedImage.isPyramidal)
-                    return 1;
-                return SelectedImage.Resolution;
+                var image = CurrentImage;
+                return image?.isPyramidal == true ? image.Resolution : 1;
             }
             set
             {
-                if (SelectedImage.isPyramidal)
-                    SelectedImage.Resolution = value;
+                var image = CurrentImage;
+                if (image?.isPyramidal == true)
+                    image.Resolution = value;
                 if (!_suppressViewUpdates)
                 {
-                    if (SelectedImage?.isPyramidal == true)
+                    if (image?.isPyramidal == true)
                         UpdateView();
                     else if (View != null)
                     {
@@ -4593,7 +4626,7 @@ namespace BioGTK
         public void UpdateView(bool updateImages = true)
         {
             refresh = true;
-            if (SelectedImage?.isPyramidal == true)
+            if (CurrentImage?.isPyramidal == true)
             {
                 RequestDeferredRender();
             }
@@ -4939,7 +4972,12 @@ namespace BioGTK
 
         private bool TryNavigateFromOverview(double eventX, double eventY)
         {
-            if (SelectedImage?.isPyramidal != true || !ShowOverview || overview.Width <= 0 || overview.Height <= 0)
+            var image = CurrentImage;
+            if (image?.isPyramidal != true || !ShowOverview)
+                return false;
+
+            EnsureOverviewCurrent(image);
+            if (overview.Width <= 0 || overview.Height <= 0)
                 return false;
 
             double overviewX = eventX;
@@ -4947,11 +4985,11 @@ namespace BioGTK
             if (!overview.IntersectsWith(overviewX, overviewY))
                 return false;
 
-            TryGetPyramidalViewerBounds(SelectedImage, out double imageMinX, out double imageMinY, out double imageMaxX, out double imageMaxY);
+            TryGetPyramidalViewerBounds(image, out double imageMinX, out double imageMinY, out double imageMaxX, out double imageMaxY);
             double fullResWidth = Math.Max(1, imageMaxX - imageMinX);
             double fullResHeight = Math.Max(1, imageMaxY - imageMinY);
-            double viewWorldW = View.AllocatedWidth * Resolution;
-            double viewWorldH = View.AllocatedHeight * Resolution;
+            double viewWorldW = View.AllocatedWidth * image.Resolution;
+            double viewWorldH = View.AllocatedHeight * image.Resolution;
 
             double fullResX = imageMinX + (((overviewX - overview.X) / overview.Width) * fullResWidth);
             double fullResY = imageMinY + (((overviewY - overview.Y) / overview.Height) * fullResHeight);
@@ -4977,7 +5015,7 @@ namespace BioGTK
                 Tools.currentTool = Tools.GetTool("move");
             if (e.Event.Button == 1)
                 mouseLeftState = false;
-            if (SelectedImage == null)
+            if (CurrentImage == null)
                 return;
             App.viewer = this;
             PointD pointer = ImageToViewSpace(e.Event.X, e.Event.Y);
@@ -5002,7 +5040,7 @@ namespace BioGTK
                 mouseLeftState = true;
             else
                 mouseLeftState = false;
-            if (SelectedImage == null)
+            if (CurrentImage == null)
                 return;
             App.viewer = this;
             PointD pointer = ImageToViewSpace(e.Event.X, e.Event.Y);
@@ -5611,7 +5649,7 @@ namespace BioGTK
             maxY = minY + image.Volume.Height;
 
             ITileSchema schema = null;
-            if (image == SelectedImage)
+            if (ReferenceEquals(image, CurrentImage))
             {
                 schema = openSlide
                     ? _openSlideBase?.Schema
@@ -5693,7 +5731,7 @@ namespace BioGTK
 
         private void ForceNavigationRefresh()
         {
-            if (SelectedImage?.isPyramidal == true)
+            if (CurrentImage?.isPyramidal == true)
             {
                 // Go To, pan, and zoom only change viewport geometry. Keep
                 // reusable tile downloads alive and supersede stale layout work.
@@ -5714,7 +5752,7 @@ namespace BioGTK
         {
             GLib.Timeout.Add(delayMs, () =>
             {
-                if (_viewerCleanupDone || SelectedImage?.isPyramidal != true)
+                if (_viewerCleanupDone || CurrentImage?.isPyramidal != true)
                     return false;
 
                 ExecuteDeferredRender();
@@ -5885,13 +5923,11 @@ namespace BioGTK
             return fallback > 0 ? fallback : targetResolution;
         }
 
-        private double PickInitialResolution()
+        private double PickInitialResolution(BioImage image)
         {
             // Exclude macro/label levels.
-            int maxLevel = MacroResolution.HasValue
-                ? MacroResolution.Value - 1
-                : SelectedImage.Resolutions.Count - 1;
-            maxLevel = Math.Clamp(maxLevel, 0, SelectedImage.Resolutions.Count - 1);
+            int maxLevel = (image.MacroResolution ?? image.Resolutions.Count) - 1;
+            maxLevel = Math.Clamp(maxLevel, 0, image.Resolutions.Count - 1);
 
             // Prefer reading from the schema so we match TileUtil.GetLevel exactly.
             var schema = openSlide
@@ -5907,7 +5943,7 @@ namespace BioGTK
             }
 
             // Fallback: derive from BioImage geometry (used before SlideBase is set).
-            return SelectedImage.GetUnitPerPixel(maxLevel);
+            return image.GetUnitPerPixel(maxLevel);
         }
 
         #endregion
@@ -5945,38 +5981,39 @@ namespace BioGTK
 
         private void Initialize()
         {
+            var image = CurrentImage;
             // Pyramidal images can come from either OpenSlideBase or SlideBase.
             // Zarr-backed pyramids are not guaranteed to report ImageType.pyramidal
             // even when they need the pyramidal tile renderer, so key off isPyramidal.
-            if (SelectedImage?.isPyramidal == true)
+            if (image?.isPyramidal == true)
             {
-                bool useSlideBase = SelectedImage.SlideBase != null;
-                bool useOpenSlideBase = !useSlideBase && SelectedImage.OpenSlideBase != null;
+                bool useSlideBase = image.SlideBase != null;
+                bool useOpenSlideBase = !useSlideBase && image.OpenSlideBase != null;
 
                 if (useSlideBase)
                 {
                     openSlide = false;
-                    var sb = SelectedImage.SlideBase;
-                    _slideSource = SelectedImage.SlideBase;
+                    var sb = image.SlideBase;
+                    _slideSource = sb;
                     _slideBase = sb;
-                    NormalizeOsmSchemaOrigin(sb, SelectedImage);
+                    NormalizeOsmSchemaOrigin(sb, image);
                     var sbResolutions = sb.Schema?.Resolutions;
                     if (sbResolutions != null && sbResolutions.Count > 0)
                         Resolution = sbResolutions[sbResolutions.Count - 1].UnitsPerPixel;
                     if (MacOS) sKSlideRenderer?.SetSource(sb);
                     else slideRenderer?.SetSource(sb);
 
-                    if (SelectedImage.Type == BioImage.ImageType.well)
+                    if (image.Type == BioImage.ImageType.well)
                     {
-                        RebuildSchemaForWell(SelectedImage);
-                        NormalizeOsmSchemaOrigin(sb, SelectedImage);
+                        RebuildSchemaForWell(image);
+                        NormalizeOsmSchemaOrigin(sb, image);
                     }
                 }
                 else if (useOpenSlideBase)
                 {
                     openSlide = true;
-                    var sb = SelectedImage.OpenSlideBase;
-                    _openSlideSource = SelectedImage.OpenSlideBase;
+                    var sb = image.OpenSlideBase;
+                    _openSlideSource = sb;
                     _openSlideBase = sb;
                     var sbResolutions = sb.Schema?.Resolutions;
                     if (sbResolutions != null && sbResolutions.Count > 0)
@@ -5985,9 +6022,9 @@ namespace BioGTK
                     if (MacOS) sKSlideRenderer?.SetSource(sb);
                     else slideRenderer?.SetSource(sb);
                     
-                    if (SelectedImage.Type == BioImage.ImageType.well)
+                    if (image.Type == BioImage.ImageType.well)
                     {
-                        RebuildSchemaForWell(SelectedImage);
+                        RebuildSchemaForWell(image);
                     }
                 }
                 else
@@ -5998,8 +6035,8 @@ namespace BioGTK
             // Do not force a thumbnail-like pyramid level here. GoToImage handles
             // the visible zoom for pyramidal images; non-pyramidal images still
             // use the legacy initial resolution path.
-            if (!SelectedImage.isPyramidal)
-                Resolution = PickInitialResolution();
+            if (image?.isPyramidal == false)
+                Resolution = PickInitialResolution(image);
         }
 
         public void RebuildSchemaForWell(BioImage b)
