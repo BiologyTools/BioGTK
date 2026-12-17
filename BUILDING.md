@@ -56,6 +56,8 @@ Linux release builds need an IKVM11 package with matching `IKVM.CoreLib.dll`, `I
 
 For GitHub Actions, set `BIOGTK_LINUX_IKVM_VERSION` to the exact package version and `BIOGTK_LINUX_IKVM_FEED` to a NuGet source the runner can reach. For local builds, set `BioGTKLinuxIkvmVersion` and use `RestoreAdditionalProjectSources` for the feed or local package directory.
 
+The ARM64 release workflow builds and bundles GLFW 3.4 on a native runner so OpenTK can open image views.
+
 ## Setting up segmentation models
 
 ### Segment Anything 2

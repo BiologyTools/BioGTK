@@ -63,6 +63,14 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Install GLFW build dependencies on ARM64
+        if: matrix.rid == 'linux-arm64'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake pkg-config \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols
+
       - name: Publish and package
         working-directory: BioGTK/BioGTK
         shell: bash
@@ -99,6 +107,10 @@ jobs:
             -p:RuntimeIdentifiers="$RID" -p:GeneratePackageOnBuild=false -p:RestoreNoHttpCache=true \
             -p:CustomAfterMicrosoftCommonTargets="$linux_targets" -o "$publish"
 
+          if [[ "$RID" == linux-arm64 ]]; then
+            bash "$GITHUB_WORKSPACE/packaging/Source/packaging/build-linux-arm64-glfw.sh" "$publish"
+            test -s "$publish/libglfw.so.3"
+          fi
           test -x "$publish/BioGTKApp"
           test -s "$publish/BioGTK.dll"
           test -s "$publish/libcoreclr.so"
