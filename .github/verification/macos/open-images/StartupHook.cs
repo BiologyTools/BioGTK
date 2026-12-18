@@ -137,6 +137,13 @@ internal static class StartupHook
                 if (pixels.Length == 0 || Array.TrueForAll(pixels, value => value == 0))
                     throw new InvalidOperationException("The CZI did not decode its pixel data.");
             }
+            else if (expected is "sharpen-single" or "sharpen-stack")
+            {
+                int expectedDepth = expected == "sharpen-stack" ? 2 : 1;
+                if (depth != expectedDepth || pyramid)
+                    throw new InvalidOperationException($"Expected {expectedDepth} Sharpen input planes, got Z={depth}, pyramid={pyramid}.");
+                await VerifySharpenFromMenu(tabs, view, image, expectedDepth);
+            }
             else
             {
                 if (depth != 2 || pyramid)
@@ -159,4 +166,92 @@ internal static class StartupHook
             Environment.Exit(1);
         }
     }
+
+    private static Task VerifySharpenFromMenu(object tabs, Type view, object source, int expectedDepth)
+    {
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool activated = false;
+        bool confirmedStack = false;
+        int ticksAfterActivation = 0;
+        var deadline = DateTime.UtcNow.AddSeconds(35);
+        var selected = view.GetProperty("SelectedImage", BindingFlags.Static | BindingFlags.Public)!;
+        var getPixel = source.GetType().GetMethod("GetValue", new[] { typeof(int), typeof(int), typeof(int), typeof(int), typeof(int) })!;
+        var commandMenu = tabs.GetType().GetField("commandsMenu", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(tabs)!;
+        var gtk = Assembly.Load("GtkSharp");
+        var gtkWindows = gtk.GetType("Gtk.Window", true)!.GetMethod("ListToplevels", Type.EmptyTypes)!;
+        var responseType = gtk.GetType("Gtk.ResponseType", true)!;
+
+        RegisterPoll(() =>
+        {
+            try
+            {
+                if (!activated)
+                {
+                    var item = FindMenuItem(commandMenu, "Sharpen") ?? throw new InvalidOperationException("Sharpen is missing from Commands.");
+                    Console.WriteLine("Activating Sharpen from the GTK menu.");
+                    item.GetType().GetMethod("Activate", Type.EmptyTypes)!.Invoke(item, null);
+                    Console.WriteLine("The Sharpen menu signal returned to GTK.");
+                    activated = true;
+                    return true;
+                }
+
+                foreach (object window in (IEnumerable)gtkWindows.Invoke(null, null)!)
+                {
+                    var type = window.GetType();
+                    if (type.GetProperty("Visible")!.GetValue(window) is not true)
+                        continue;
+                    var title = type.GetProperty("Title")!.GetValue(window);
+                    if (Equals(title, "ImageJ Command Failed"))
+                        throw new InvalidOperationException((string?)type.GetProperty("Text")?.GetValue(window));
+                    if (!confirmedStack && expectedDepth > 1 && Equals(title, "Sharpen Stack"))
+                    {
+                        type.GetMethod("Respond", new[] { responseType })!.Invoke(window, new[] { Enum.Parse(responseType, "Yes") });
+                        confirmedStack = true;
+                    }
+                }
+
+                ticksAfterActivation++;
+                if (DateTime.UtcNow > deadline)
+                    throw new TimeoutException($"Sharpen did not display a result. GTK processed {ticksAfterActivation} timer ticks after activation.");
+
+                var result = selected.GetValue(null);
+                if (result == null || ReferenceEquals(result, source))
+                    return true;
+
+                var resultName = (string)result.GetType().GetProperty("Filename")!.GetValue(result)!;
+                if (expectedDepth == 1 && resultName != "Sharpen-2.tif")
+                    throw new InvalidOperationException($"Expected the first Sharpen result to be Sharpen-2.tif, got {resultName}.");
+                int resultDepth = (int)result.GetType().GetProperty("SizeZ")!.GetValue(result)!;
+                int sourcePixel = Convert.ToInt32(getPixel.Invoke(source, new object[] { 0, 0, 0, 4, 4 }));
+                int resultPixel = Convert.ToInt32(getPixel.Invoke(result, new object[] { 0, 0, 0, 4, 4 }));
+                if (resultDepth != expectedDepth || sourcePixel != 128 || resultPixel <= sourcePixel)
+                    throw new InvalidOperationException($"Sharpen returned Z={resultDepth}, source pixel {sourcePixel}, result pixel {resultPixel}.");
+                if (expectedDepth > 1 && (!confirmedStack ||
+                    Convert.ToInt32(getPixel.Invoke(result, new object[] { 1, 0, 0, 4, 4 })) != resultPixel))
+                    throw new InvalidOperationException("Sharpen did not confirm stack scope and process both planes.");
+
+                Console.WriteLine($"Commands > Sharpen displayed a {resultDepth}-plane result with center pixel {resultPixel}; GTK stayed responsive.");
+                completed.TrySetResult();
+            }
+            catch (Exception error)
+            {
+                completed.TrySetException(error);
+            }
+            return false;
+        });
+        return completed.Task;
+    }
+
+    private static object? FindMenuItem(object item, string label)
+    {
+        if (Equals(item.GetType().GetProperty("Label")?.GetValue(item), label))
+            return item;
+        var submenu = item.GetType().GetProperty("Submenu")?.GetValue(item);
+        if (submenu?.GetType().GetProperty("Children")?.GetValue(submenu) is IEnumerable children)
+            foreach (object child in children)
+                if (FindMenuItem(child, label) is { } match)
+                    return match;
+        return null;
+    }
+
 }

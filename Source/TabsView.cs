@@ -684,6 +684,7 @@ namespace BioGTK
             builder.Autoconnect(this);
             AnnotationHistoryUi.AddMenu(MainMenu);
             WorkspaceRecovery.AddMenu(MainMenu, this);
+            SettingsDialog.AddMenuItem(MainMenu, this);
             KeyPressEvent += (_, args) => AnnotationHistoryUi.HandleShortcut(this, args);
             InitializeOpenRecentMenu();
             filteredMenu.Active = true;
@@ -795,22 +796,41 @@ namespace BioGTK
             recentMenu.ShowAll();
         }
 
-        private async void CommandMenuItem_Activated(object o, EventArgs args)
+        private void CommandMenuItem_Activated(object o, EventArgs args)
         {
-            if (ImageView.SelectedImage == null || o is not MenuItem m)
+            if (o is not MenuItem item)
                 return;
 
+            string commandName = item.Label;
+            BioImage sourceImage = ImageView.SelectedImage;
+            // Let GTK dismiss the menu and release its grab before opening any dialog.
+            GLib.Idle.Add(() =>
+            {
+                _ = RunActivatedImageJCommandAsync(commandName, sourceImage);
+                return false;
+            });
+        }
+
+        private async Task RunActivatedImageJCommandAsync(string commandName, BioImage sourceImage)
+        {
             try
             {
-                await RunCommandMenuItemAsync(m);
+                if (sourceImage == null)
+                    throw new InvalidOperationException("Open or select an image before running an ImageJ command.");
+                if (DocumentChanges.IsSaving(sourceImage))
+                    throw new InvalidOperationException("Wait for the image to finish saving, then try the command again.");
+
+                string log = $"Running ImageJ command '{commandName}' on '{sourceImage.Filename}'.";
+                AppLog.Append(log);
+                Console.WriteLine(log);
+                await RunCommandMenuItemAsync(commandName, sourceImage);
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"[TabsView.CommandMenuItem] command=\"{m.Label}\" {ex}");
-                Exception detail = ex;
-                while (detail.InnerException != null)
-                    detail = detail.InnerException;
-                string errorMessage = $"Command \"{m.Label}\" failed.\n\n{detail.Message}";
+                string log = $"ImageJ command '{commandName}' failed: {ex}";
+                AppLog.Append(log);
+                Console.Error.WriteLine(log);
+                string errorMessage = $"Command \"{commandName}\" failed.\n\n{ex.GetBaseException().Message}";
                 Gtk.Application.Invoke(delegate
                 {
                     var dialog = new MessageDialog(this, DialogFlags.Modal,
@@ -828,71 +848,110 @@ namespace BioGTK
             }
         }
 
-        private async Task RunCommandMenuItemAsync(MenuItem m)
+        private async Task RunCommandMenuItemAsync(string commandName, BioImage sourceImage)
         {
-            BioImage sourceImage = ImageView.SelectedImage;
-            if (sourceImage == null || DocumentChanges.IsSaving(sourceImage)) return;
             App.tools?.FinishAnnotationGesture();
             using var commandLock = AnnotationHistory.For(sourceImage).LockCommand();
             BioImage bm;
-            string command = "run(\"" + m.Label + "\");";
-            if (ImageView.SelectedImage.isPyramidal)
+            string command = $"run({Q(commandName)});";
+            if (sourceImage.isPyramidal)
             {
-                YesNoDialog pd = YesNoDialog.Create("Run on all pyramidal levels?");
-                if (pd.Run() == (int)ResponseType.Yes)
+                ResponseType scope = RunCommandDialog(YesNoDialog.Create("Run on all pyramidal levels?"));
+                if (scope == ResponseType.Yes)
                 {
-                    StartProgress("Run Command", "Running " + m.Label + " on all pyramid levels.");
+                    int progressId = StartProgress("Run Command", "Running " + commandName + " on all pyramid levels.");
                     try
                     {
-                        bm = await ImageJ.RunOnAllPyramidLevels(ImageView.SelectedImage, command, BioConsole.headless, BioConsole.onTab, BioConsole.useBioformats, BioConsole.resultInNewTab);
+                        bm = await ImageJCommands.RunAsync(sourceImage, command, BioConsole.headless, BioConsole.onTab,
+                            BioConsole.useBioformats, BioConsole.resultInNewTab);
                     }
                     finally
                     {
-                        StopProgress();
+                        StopProgress(progressId);
                     }
-                    AddToRecent(m.Label);
+                }
+                else if (scope == ResponseType.No)
+                {
+                    var picker = ComboPicker.Create("Select a pyramid level", sourceImage.Resolutions.Select(l => l.ToString()).ToArray());
+                    int level;
+                    try
+                    {
+                        picker.TransientFor = this;
+                        if (picker.Run() != (int)ResponseType.Ok)
+                            return;
+                        level = picker.SelectedIndex;
+                    }
+                    finally
+                    {
+                        picker.Destroy();
+                    }
+                    bool currentViewOnly = false;
+                    if (IsRemoteZarrSource(sourceImage))
+                    {
+                        ResponseType region = RunCommandDialog(YesNoDialog.Create("Use only the current visible region for speed?"));
+                        if (region != ResponseType.Yes && region != ResponseType.No)
+                            return;
+                        currentViewOnly = region == ResponseType.Yes;
+                    }
+
+                    string scopeText = currentViewOnly ? $"the visible region of pyramid level {level + 1}" : $"pyramid level {level + 1}";
+                    int progressId = StartProgress("Run Command", $"Running {commandName} on {scopeText}.");
+                    try
+                    {
+                        bm = await ImageJCommands.RunPyramidLevelAsync(sourceImage, command, level, BioConsole.headless,
+                            BioConsole.onTab, BioConsole.useBioformats, BioConsole.resultInNewTab, currentViewOnly);
+                    }
+                    finally
+                    {
+                        StopProgress(progressId);
+                    }
                 }
                 else
-                {
-                    ComboPicker cpd = ComboPicker.Create("Select pyramidal level to run command on.", ImageView.SelectedImage.Resolutions.Select(l => l.ToString()).ToArray());
-                    if(cpd.Run() == (int)ResponseType.Ok)
-                    {
-                        int level = cpd.SelectedIndex;
-                        bool currentViewOnly = false;
-                        if (IsRemoteZarrSource(ImageView.SelectedImage))
-                        {
-                            YesNoDialog speedDialog = YesNoDialog.Create("Use only the current visible region for speed?");
-                            currentViewOnly = speedDialog.Run() == (int)ResponseType.Yes;
-                        }
-
-                        string scopeText = currentViewOnly
-                            ? "the current visible region of pyramid level " + (level + 1).ToString()
-                            : "pyramid level " + (level + 1).ToString();
-                        StartProgress("Run Command", "Running " + m.Label + " on " + scopeText + ".");
-                        try
-                        {
-                            bm = await ImageJ.RunOnPyramidalImage(ImageView.SelectedImage, command, level, BioConsole.headless, BioConsole.onTab, BioConsole.useBioformats, BioConsole.resultInNewTab, currentViewOnly);
-                        }
-                        finally
-                        {
-                            StopProgress();
-                        }
-                        AddToRecent(m.Label);
-                    }
-                    else
-                    {
-                        return;
-                    }
-                }
-                Console.WriteLine($"[TabsView.CommandMenuItem] pyramidal result={(bm == null ? "null" : bm.ID)}");
-                await PresentCommandResultAsync(sourceImage, bm, m.Label);
-                return;
+                    return;
             }
-            bm = await ImageJCommands.RunAsync(sourceImage, command, BioConsole.headless, BioConsole.onTab,
-                BioConsole.useBioformats, BioConsole.resultInNewTab);
-            Console.WriteLine($"[TabsView.CommandMenuItem] stack result={(bm == null ? "null" : bm.ID)}");
-            AddToRecent(m.Label);
-            await PresentCommandResultAsync(sourceImage, bm, m.Label);
+            else
+            {
+                if (commandName == "Sharpen" && sourceImage.Buffers.Count > 1 && !BioConsole.headless)
+                {
+                    // ImageJ's Sharpen filter asks about stack scope. Show the choice
+                    // in the app so GTK keeps ownership of the modal window.
+                    using var stackScope = new MessageDialog(this, DialogFlags.Modal, MessageType.Question,
+                        ButtonsType.None, "Sharpen all {0} planes in this stack?", sourceImage.Buffers.Count);
+                    stackScope.Title = "Sharpen Stack";
+                    stackScope.AddButton("Cancel", ResponseType.Cancel);
+                    stackScope.AddButton("Current Plane", ResponseType.No);
+                    stackScope.AddButton("All Planes", ResponseType.Yes);
+                    ResponseType response;
+                    try { response = (ResponseType)stackScope.Run(); }
+                    finally { stackScope.Destroy(); }
+                    if (response != ResponseType.Yes && response != ResponseType.No)
+                        return;
+                    var position = sourceImage.Coordinate;
+                    command = response == ResponseType.Yes
+                        ? "run(\"Sharpen\", \"stack\");"
+                        : $"Stack.setPosition({position.C + 1}, {position.Z + 1}, {position.T + 1}); run(\"Sharpen\", \"slice\");";
+                }
+                bm = await ImageJCommands.RunAsync(sourceImage, command, BioConsole.headless, BioConsole.onTab,
+                    BioConsole.useBioformats, BioConsole.resultInNewTab);
+            }
+
+            Console.WriteLine($"ImageJ command '{commandName}' finished processing. Displaying result.");
+            await PresentCommandResultAsync(sourceImage, bm, commandName);
+            await InvokeOnGtkThreadAsync(() => AddToRecent(commandName));
+            AppLog.Append($"Displayed result for ImageJ command '{commandName}'.");
+        }
+
+        private ResponseType RunCommandDialog(Dialog dialog)
+        {
+            try
+            {
+                dialog.TransientFor = this;
+                return (ResponseType)dialog.Run();
+            }
+            finally
+            {
+                dialog.Destroy();
+            }
         }
 
         internal async Task PresentCommandResultAsync(BioImage sourceImage, BioImage resultImage, string description = "ImageJ command", bool preserveAnnotations = true)
@@ -913,17 +972,25 @@ namespace BioGTK
                 if (preserveAnnotations)
                     PreserveSourceAnnotations(sourceImage, resultImage,
                         labelOverlays: viewer?.GetZarrLabelOverlaysForImage(sourceImage));
-                if (!ReferenceEquals(sourceImage, resultImage)) WorkspaceRecovery.MarkGenerated(resultImage);
-                AddTab(resultImage);
+                if (!ReferenceEquals(sourceImage, resultImage))
+                {
+                    if (viewers.Any(candidate => candidate.Images.Any(other => !ReferenceEquals(other, resultImage) &&
+                        string.Equals(other.Filename, resultImage.Filename, StringComparison.OrdinalIgnoreCase))))
+                        resultImage.Rename(Images.GetImageName(resultImage.Filename));
+                    WorkspaceRecovery.MarkGenerated(resultImage);
+                }
+                AddTab(resultImage, sourcePath: null, retryOnGtkThread: false);
                 var resultViewer = viewers.FirstOrDefault(candidate => candidate.Images.Contains(resultImage));
+                if (resultViewer == null)
+                    throw new InvalidOperationException("ImageJ finished, but its result could not be displayed.");
                 if (viewer != null && viewers.Contains(viewer) && viewer.Images.Contains(sourceImage) &&
-                    resultViewer != null && !ReferenceEquals(sourceImage, resultImage))
+                    !ReferenceEquals(sourceImage, resultImage))
                 {
                     AnnotationHistory.RecordCommand(sourceImage, resultImage,
                         new CommandResultEdit(this, viewer, resultViewer, sourceImage, resultImage, description));
-                    PresentViewer(resultViewer);
                 }
                 Present();
+                SelectAutomationViewer(resultViewer);
             }).ConfigureAwait(false);
         }
 

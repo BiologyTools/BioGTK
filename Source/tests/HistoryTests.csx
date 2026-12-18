@@ -28,6 +28,7 @@ var tests = new (string Name, Action Run)[]
     ("workspace manifest, lease and path isolation", Checks.WorkspaceFiles),
     ("atomic failure keeps the last checkpoint", Checks.AtomicWrites),
     ("multi-document cancel and save failure", Checks.CloseCancel),
+    ("image close discards without asking when confirmation is disabled", Checks.CloseWithoutConfirmation),
     ("temporary dataset copies and checkpoint pruning", Checks.DatasetCopy),
     ("postponed recovery remains available", Checks.PendingSession),
     ("source file and Zarr metadata changes are detected", Checks.SourceChanges),
@@ -303,6 +304,20 @@ static class Checks
         result = DocumentClosePolicy.PrepareAsync([a, b], image => Task.FromResult(image == a ? CloseChoice.Discard : CloseChoice.Save),
             image => { DocumentChanges.MarkSaved(image, DocumentChanges.Current(image)); return Task.FromResult(true); }, _ => discarded++).GetAwaiter().GetResult();
         Check(result && discarded == 1 && !DocumentChanges.IsDirty(b));
+    }
+    public static void CloseWithoutConfirmation()
+    {
+        var annotated = Image();
+        var modifiedPixels = PixelImage();
+        var clean = Image();
+        Add(annotated, Point());
+        DocumentChanges.Change(modifiedPixels, DocumentChange.Pixels);
+        var discarded = new List<BioImage>();
+        bool result = DocumentClosePolicy.PrepareAsync([annotated, modifiedPixels, clean, annotated],
+            _ => throw new InvalidOperationException("Confirmation was disabled."),
+            _ => throw new InvalidOperationException("Closing without confirmation must not save."),
+            discarded.Add, confirmUnsavedChanges: false).GetAwaiter().GetResult();
+        Check(result && discarded.SequenceEqual([annotated, modifiedPixels]));
     }
     static WorkspaceView SavedView() => new(99, 99, 99, 1, 2, 1.5, 1.5, 3, 4, 0.25, 1,
         true, true, true, false, [2, 1, 0], [new WorkspaceChannel([10], [200])]);

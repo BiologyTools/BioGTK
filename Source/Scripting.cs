@@ -69,11 +69,6 @@ namespace BioGTK
         {
             _builder = builder;
             builder.Autoconnect(this);
-            if (useHeadlessMacRuntime && FijiApp.Executable.Length == 0)
-            {
-                headlessBox.Active = true;
-                headlessBox.Sensitive = false;
-            }
             scriptView.RowActivated += ScriptView_RowActivated;
             scriptView.ButtonPressEvent += ScriptView_ButtonPressEvent;
             this.KeyPressEvent += Scripting_KeyPressEvent;
@@ -185,9 +180,6 @@ namespace BioGTK
         public static string error;
         public static string ImageJPath = Fiji.ImageJPath;
 
-        private static readonly bool useHeadlessMacRuntime = OperatingSystem.IsMacOS() &&
-            !(AppContext.TryGetSwitch("BioLib.EnableMacOSImageJDialogs", out bool enableDialogs) && enableDialogs);
-
         private static bool IsMacroFile(string fileName)
         {
             return fileName.EndsWith(".ijm", StringComparison.OrdinalIgnoreCase) ||
@@ -199,8 +191,7 @@ namespace BioGTK
             if (image == null)
                 throw new InvalidOperationException("Open an image before running an ImageJ macro.");
 
-            bool forceHeadless = useHeadlessMacRuntime && !ImageJCommands.UsesExternalImageJ(image);
-            BioImage result = await ImageJCommands.RunAsync(image, macro, headless || forceHeadless, BioConsole.onTab,
+            BioImage result = await ImageJCommands.RunAsync(image, macro, headless, BioConsole.onTab,
                 BioConsole.useBioformats, BioConsole.resultInNewTab, argument);
             if (App.tabsView != null)
                 await App.tabsView.PresentCommandResultAsync(image, result);

@@ -185,7 +185,8 @@ internal static class WorkspaceRecovery
         return viewer?.OwnerTabs is { } tabs && await tabs.SaveOmeImagesAsync(viewer, [image], chooser.Filename, true);
     }
 
-    private static async Task<bool> PrepareCloseAsync(IEnumerable<BioImage> images, Window owner)
+    private static async Task<bool> PrepareCloseAsync(IEnumerable<BioImage> images, Window owner,
+        bool confirmUnsavedChanges = true)
     {
         await GtkThread();
         App.tools?.FinishAnnotationGesture();
@@ -211,7 +212,7 @@ internal static class WorkspaceRecovery
                     response == (int)ResponseType.Accept ? CloseChoice.Save : CloseChoice.Cancel;
             });
             return choice;
-        }, image => SaveOnGtkAsync(image, owner), image => entries[image].Discarded = true);
+        }, image => SaveOnGtkAsync(image, owner), image => entries[image].Discarded = true, confirmUnsavedChanges);
     }
 
     private static async Task<bool> SaveOnGtkAsync(BioImage image, Window owner)
@@ -229,7 +230,7 @@ internal static class WorkspaceRecovery
         var tabs = viewer.OwnerTabs;
         try
         {
-            if (!await PrepareCloseAsync(viewer.Images, viewer)) return;
+            if (!await PrepareCloseAsync(viewer.Images, viewer, SettingsDialog.ConfirmImageViewClose)) return;
             await GtkThread();
             using var closeLock = DocumentChanges.LockSaving(viewer.Images);
             if (tabs != null) tabs.Sensitive = false;

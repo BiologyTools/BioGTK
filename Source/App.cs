@@ -128,14 +128,14 @@ namespace BioGTK
                 BioLib.Recorder.outputConsole = value;
             }
         }
-        public static bool UseFiji => FijiApp.Executable.Length == 0 || FijiApp.IsFijiInstallation;
+        public static bool UseFiji => true;
 
-        /// <summary>Reloads the optional external Fiji or ImageJ executable from Settings.txt.</summary>
+        /// <summary>Clears legacy external launcher settings so ImageJ stays in process.</summary>
         public static bool SetFijiOrImageJPath()
         {
-            BioLib.Settings.AddSettings("ImageJPath", string.Empty);
-            BioLib.Settings.Load();
-            return FijiApp.Configure(BioLib.Settings.GetSettings("ImageJPath"));
+            Fiji.ImageJPath = string.Empty;
+            ImageJ.ImageJPath = string.Empty;
+            return false;
         }
         public static void MoveToMain(Window window)
         {
@@ -162,6 +162,9 @@ namespace BioGTK
         /// Initialize() is a function that initializes the BioImage Suite Web
         public static void Initialize()
         {
+            // Use the shared interactive ImageJ runtime with IKVM11. BioLib still
+            // checks this switch before initializing its embedded runtime.
+            AppContext.SetSwitch("BioLib.EnableMacOSImageJDialogs", true);
             TemporaryZarrStorage.Initialize();
             AppLog.Clear();
             Console.WriteLine("Initializing components.");

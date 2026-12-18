@@ -66,6 +66,7 @@ namespace BioGTK
             SetupHandlers();
             var menuBar = (MenuBar)builder.GetObject("menuBar");
             WorkspaceRecovery.AddMenu(menuBar, this, includeDocumentActions: false);
+            SettingsDialog.AddMenuItem(menuBar, this);
             var run = new MenuItem("Run");
             menuBar.Insert(run, 1);
             RecordingMenu.AddGuiTo(run, this);
