@@ -182,6 +182,7 @@ jobs:
           if-no-files-found: error
 
   release:
+    if: inputs.tag != 'Release-6.9.1' && github.event.release.tag_name != 'Release-6.9.1'
     name: Attach both tarballs to the release
     needs: build
     runs-on: ubuntu-24.04

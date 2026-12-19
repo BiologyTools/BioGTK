@@ -143,6 +143,7 @@ jobs:
           ./.github/windows/test-startup.ps1 -Bin (Join-Path $folder 'bin') -PortableLauncher (Join-Path $folder 'Start BioGTK.cmd')
 
   release:
+    if: inputs.tag != 'Release-6.9.1' && github.event.release.tag_name != 'Release-6.9.1'
     name: Publish the tested Windows downloads
     needs: test
     runs-on: ubuntu-24.04

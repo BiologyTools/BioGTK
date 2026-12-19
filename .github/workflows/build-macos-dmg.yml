@@ -159,7 +159,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: inputs.tag != '' || github.event_name == 'release'
+    if: (inputs.tag != '' || github.event_name == 'release') && inputs.tag != 'Release-6.9.1' && github.event.release.tag_name != 'Release-6.9.1'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
