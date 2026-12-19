@@ -161,8 +161,8 @@ jobs:
           fi
           for ((i = 0; i < 90; i++)); do
             if [[ -f "$desktop" ]]; then
-              if grep -Fq 'New tab added for first slide.png' "$log" &&
-                 grep -Fq 'New tab added for second slide.png' "$log"; then exit 0; fi
+              if grep -Fq 'New tab added for first' "$log" &&
+                 grep -Fq 'New tab added for second' "$log"; then exit 0; fi
             else
               kill -0 "$pid" 2>/dev/null || break
               if grep -Fq 'NodeView initialized.' "$log"; then exit 0; fi

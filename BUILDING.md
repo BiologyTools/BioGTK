@@ -52,9 +52,9 @@ The repository's `NuGet.Config` restores Automation.NET from `Source/nuget`. The
 
 ## Linux release runtime
 
-Linux release builds need an IKVM11 package with matching `IKVM.CoreLib.dll`, `IKVM.Java.dll`, and `IKVM.Runtime.dll` files under `runtimes/linux/lib/net8.0`. The BioGTK 6.9.1 Linux archives use the complete `8.15.6-local.1` build and share the Bio-Formats reader bundled in Fiji with BioLib.
+Linux release builds compile against IKVM11 8.15.6 and restore the complete Linux runtime assemblies from IKVM 8.15.0. The published IKVM11 8.15.6 package lacks a Linux `IKVM.Java.dll`. The native x64 and ARM64 release jobs verify that the packaged app starts and opens images.
 
-For GitHub Actions, set `BIOGTK_LINUX_IKVM_VERSION` to the exact package version and `BIOGTK_LINUX_IKVM_FEED` to a NuGet source the runner can reach. For local builds, set `BioGTKLinuxIkvmVersion` and use `RestoreAdditionalProjectSources` for the feed or local package directory.
+`BIOGTK_LINUX_IKVM_VERSION` selects the compile-time IKVM11 package. `BIOGTK_LINUX_IKVM_FEED` adds a NuGet source when needed. The Linux runtime assembly set remains pinned to IKVM 8.15.0.
 
 The ARM64 release workflow builds and bundles GLFW 3.4 on a native runner so OpenTK can open image views.
 

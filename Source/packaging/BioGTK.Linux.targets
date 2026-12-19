@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup Condition="'$(RuntimeIdentifier)' == 'linux-x64' Or '$(RuntimeIdentifier)' == 'linux-arm64'">
     <PackageReference Include="IKVM11" Version="[$(BioGTKLinuxIkvmVersion)]" GeneratePathProperty="true" />
+    <PackageReference Include="IKVM" Version="[8.15.0]" IncludeAssets="runtime" GeneratePathProperty="true" />
   </ItemGroup>
 
   <!-- BioLib already uses Fiji's Bio-Formats reader with this Linux Java runtime. -->
@@ -17,7 +18,7 @@
   <Target Name="UseMatchingLinuxIkvmRuntime" AfterTargets="ComputeResolvedFilesToPublishList"
           Condition="'$(MSBuildProjectName)' == 'BioGTKApp' And ('$(RuntimeIdentifier)' == 'linux-x64' Or '$(RuntimeIdentifier)' == 'linux-arm64')">
     <PropertyGroup>
-      <_LinuxIkvmDirectory>$(PkgIKVM11)/runtimes/linux/lib/net8.0</_LinuxIkvmDirectory>
+      <_LinuxIkvmDirectory>$(PkgIKVM)/runtimes/linux/lib/net8.0</_LinuxIkvmDirectory>
     </PropertyGroup>
     <ItemGroup>
       <_LinuxIkvmAssembly Include="$(_LinuxIkvmDirectory)/IKVM.CoreLib.dll" RelativePath="IKVM.CoreLib.dll" />
@@ -25,7 +26,7 @@
       <_LinuxIkvmAssembly Include="$(_LinuxIkvmDirectory)/IKVM.Runtime.dll" RelativePath="IKVM.Runtime.dll" />
     </ItemGroup>
     <Error Condition="!Exists('%(_LinuxIkvmAssembly.Identity)')"
-           Text="IKVM11 $(BioGTKLinuxIkvmVersion) is missing '%(_LinuxIkvmAssembly.Identity)'. Set BioGTKLinuxIkvmVersion to a package with the complete Linux runtime and RestoreAdditionalProjectSources to its NuGet feed." />
+           Text="The Linux IKVM runtime is missing '%(_LinuxIkvmAssembly.Identity)'." />
     <ItemGroup>
       <!-- Publish the assemblies together even if project references contributed copies. -->
       <ResolvedFileToPublish Remove="@(_LinuxIkvmAssembly)" MatchOnMetadata="RelativePath" MatchOnMetadataOptions="PathLike" />

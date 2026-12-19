@@ -28,7 +28,7 @@
 		- Open Zarr images through the File menu and register them in the Images table so they appear in NodeView and TabsView.
 		- Preserve 48-bit RGB color and 16-bit channel values when running ImageJ commands, including across Zarr pyramid levels. This fix is included in the Windows x64, Linux x64 and ARM64, Intel macOS, and Apple Silicon macOS downloads.
 		- Correct TIFF byte order and restore SVS pyramid previews through OpenSlide on macOS.
-		- Include the complete IKVM11 runtime in Windows and Linux packages and bundle GLFW for Linux ARM64.
+		- Include the required IKVM runtime assemblies in Windows and Linux packages and bundle GLFW for Linux ARM64.
 	</PackageReleaseNotes>
     <Authors>Erik Repo</Authors>
   </PropertyGroup>
