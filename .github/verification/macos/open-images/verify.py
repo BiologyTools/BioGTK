@@ -31,6 +31,30 @@ def create_zarr(folder):
         (array / "0.0").write_bytes(bytes([128]) * size * size)
 
 
+def create_rgb48_zarr(folder):
+    folder.mkdir()
+    (folder / ".zgroup").write_text(json.dumps({"zarr_format": 2}), encoding="utf-8")
+    (folder / ".zattrs").write_text(json.dumps({
+        "multiscales": [{
+            "version": "0.4",
+            "axes": [{"name": "c", "type": "channel"}, {"name": "y", "type": "space"}, {"name": "x", "type": "space"}],
+            "datasets": [{"path": str(i), "coordinateTransformations": [{"type": "scale", "scale": [1, 2 ** i, 2 ** i]}]} for i in range(2)],
+        }],
+        "bioimager": {"samplesPerChannel": 3, "cameraChannelNames": ["RGB 1", "RGB 2"]},
+    }), encoding="utf-8")
+    for level, size in enumerate((16, 8)):
+        array = folder / str(level)
+        array.mkdir()
+        (array / ".zarray").write_text(json.dumps({
+            "zarr_format": 2, "shape": [6, size, size], "chunks": [1, size, size], "dtype": "<u2",
+            "compressor": None, "fill_value": 0, "order": "C", "filters": None,
+        }), encoding="utf-8")
+        for sample in range(6):
+            value = 500 + (sample % 3) * 7000 + level * 100 + (sample // 3) * 1000
+            data = np.full((size, size), value, dtype="<u2")
+            (array / f"{sample}.0.0").write_bytes(data.tobytes())
+
+
 def create_images(folder):
     stack = np.stack([np.full((96, 128), value, dtype=np.uint16) for value in (1000, 2000)])
     metadata = {"axes": "ZYX", "PhysicalSizeX": 0.5, "PhysicalSizeY": 0.5}
@@ -54,10 +78,11 @@ def create_images(folder):
         # as associated images, so use a described IFD for the reduced level.
         writer.write(rgb[::2, ::2], tile=(128, 128), photometric="rgb", description=aperio + "layer", metadata=None)
     create_zarr(folder / "TwoLevels.zarr")
+    create_rgb48_zarr(folder / "TwoLevelsRGB48.zarr")
     return (("Two planes.ome.tif", "1000,2000"), ("ImageJ stack.tif", "1000,2000"),
             ("Plain stack.tif", "1000,2000"), ("Åperio slide.svs", "pyramid"),
             ("Sharpen.tif", "sharpen-single"), ("Sharpen stack.tif", "sharpen-stack"),
-            ("TwoLevels.zarr", "zarr"))
+            ("TwoLevels.zarr", "zarr"), ("TwoLevelsRGB48.zarr", "rgb48"))
 
 
 def verify(app, slide=None, czi=None):
@@ -80,17 +105,22 @@ def verify(app, slide=None, czi=None):
         )
         binaries = work / "binaries"
         subprocess.run(["dotnet", "build", project, "-c", "Release", "-o", binaries], check=True)
+        # Processing all pyramid levels creates temporary Zarr data beside the executable.
+        installed_app = work / "BioGTK.app"
+        subprocess.run(["ditto", app, installed_app], check=True)
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", installed_app], check=True)
         failures = []
         for filename, expected in checks:
             print(f"Testing {filename}", flush=True)
             env = {**os.environ, "DOTNET_STARTUP_HOOKS": str(binaries / "OpenProbe.dll"),
                    "BIOGTK_OPEN_PROBE_PATH": str(work / filename), "BIOGTK_OPEN_PROBE_EXPECTED": expected}
             try:
-                with subprocess.Popen([executable], env=env) as process:
+                app_executable = installed_app / "Contents/MacOS/BioGTKApp" if expected == "rgb48" else executable
+                with subprocess.Popen([app_executable], env=env) as process:
                     try:
-                        code = process.wait(timeout=45 if expected.startswith("sharpen-") else 75)
+                        code = process.wait(timeout=120 if expected == "rgb48" else 45 if expected.startswith("sharpen-") else 75)
                         if code:
-                            if code < 0 and expected.startswith("sharpen-"):
+                            if code < 0 and (expected == "rgb48" or expected.startswith("sharpen-")):
                                 reports = Path.home() / "Library/Logs/DiagnosticReports"
                                 for _ in range(10):
                                     report = next((p for p in reports.glob("BioGTKApp*.ips")
