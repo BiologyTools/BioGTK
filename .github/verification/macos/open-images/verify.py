@@ -1,5 +1,6 @@
 """Check that a mounted BioGTK bundle opens stack and pyramidal test images."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +11,24 @@ import time
 
 import numpy as np
 import tifffile
+
+
+def create_zarr(folder):
+    folder.mkdir()
+    (folder / ".zgroup").write_text(json.dumps({"zarr_format": 2}), encoding="utf-8")
+    (folder / ".zattrs").write_text(json.dumps({"multiscales": [{
+        "version": "0.4",
+        "axes": [{"name": axis, "type": "space", "unit": "micrometer"} for axis in ("y", "x")],
+        "datasets": [{"path": str(level), "coordinateTransformations": [{
+            "type": "scale", "scale": [2 ** level, 2 ** level]}]} for level in range(2)],
+    }]}), encoding="utf-8")
+    for level, size in enumerate((64, 32)):
+        array = folder / str(level)
+        array.mkdir()
+        metadata = {"zarr_format": 2, "shape": [size, size], "chunks": [size, size],
+                    "dtype": "|u1", "order": "C", "compressor": None, "filters": None, "fill_value": 0}
+        (array / ".zarray").write_text(json.dumps(metadata), encoding="utf-8")
+        (array / "0.0").write_bytes(bytes([128]) * size * size)
 
 
 def create_images(folder):
@@ -34,9 +53,11 @@ def create_images(folder):
         # SVS identifies planes with nonzero subfile types or no description
         # as associated images, so use a described IFD for the reduced level.
         writer.write(rgb[::2, ::2], tile=(128, 128), photometric="rgb", description=aperio + "layer", metadata=None)
+    create_zarr(folder / "TwoLevels.zarr")
     return (("Two planes.ome.tif", "1000,2000"), ("ImageJ stack.tif", "1000,2000"),
             ("Plain stack.tif", "1000,2000"), ("Åperio slide.svs", "pyramid"),
-            ("Sharpen.tif", "sharpen-single"), ("Sharpen stack.tif", "sharpen-stack"))
+            ("Sharpen.tif", "sharpen-single"), ("Sharpen stack.tif", "sharpen-stack"),
+            ("TwoLevels.zarr", "zarr"))
 
 
 def verify(app, slide=None, czi=None):

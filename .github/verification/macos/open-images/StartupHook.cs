@@ -84,7 +84,8 @@ internal static class StartupHook
             return false;
         }
 
-        string menu = path.EndsWith(".ome.tif", StringComparison.OrdinalIgnoreCase) ? "openOMEImagesMenu" : "openImagesMenu";
+        string menu = Directory.Exists(path) ? "openZarr" :
+            path.EndsWith(".ome.tif", StringComparison.OrdinalIgnoreCase) ? "openOMEImagesMenu" : "openImagesMenu";
         var item = tabs.GetType().GetField(menu, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(tabs)!;
         tabs.GetType().GetMethod("ShowAll", Type.EmptyTypes)!.Invoke(tabs, null);
         RegisterPoll(Poll);
@@ -110,7 +111,13 @@ internal static class StartupHook
             var type = image.GetType();
             int depth = (int)type.GetProperty("SizeZ")!.GetValue(image)!;
             bool pyramid = (bool)type.GetProperty("isPyramidal")!.GetValue(image)!;
-            if (expected is "pyramid" or "svs")
+            if (expected == "zarr")
+            {
+                if (!pyramid || ((IList)type.GetField("Resolutions")!.GetValue(image)!).Count != 2)
+                    throw new InvalidOperationException("The Zarr image opened without its two pyramid levels.");
+                await VerifyZarrRegistration(app, tabs, image, Path.GetFileName(path));
+            }
+            else if (expected is "pyramid" or "svs")
             {
                 if (expected == "pyramid" && !pyramid)
                     throw new InvalidOperationException("The whole-slide image opened without its pyramid.");
@@ -165,6 +172,44 @@ internal static class StartupHook
                 cause.GetType().GetMethod("printStackTrace", Type.EmptyTypes)?.Invoke(cause, null);
             Environment.Exit(1);
         }
+    }
+
+    private static Task VerifyZarrRegistration(Type app, object tabs, object image, string name)
+    {
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        RegisterPoll(() =>
+        {
+            try
+            {
+                var registry = (IList)Assembly.Load("BioLib").GetType("BioLib.Images", true)!
+                    .GetField("images")!.GetValue(null)!;
+                if (!registry.Contains(image))
+                    throw new InvalidOperationException("The opened Zarr is missing from the Images registry.");
+
+                var notebook = tabs.GetType().GetField("tabsView", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(tabs)!;
+                var page = notebook.GetType().GetMethod("GetNthPage")!.Invoke(notebook, new object[] { 0 });
+                if (page == null || page.GetType().GetProperty("Visible")!.GetValue(page) is not true)
+                    throw new InvalidOperationException("The Zarr tab is missing or hidden.");
+                var label = notebook.GetType().GetMethod("GetTabLabel")!.Invoke(notebook, new[] { page })!;
+                if (!Equals(label.GetType().GetProperty("Text")!.GetValue(label), name))
+                    throw new InvalidOperationException($"The tab is missing the Zarr filename '{name}'.");
+
+                var node = app.GetField("nodeView")!.GetValue(null)!;
+                var tree = node.GetType().GetField("tree", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(node)!;
+                var model = tree.GetType().GetProperty("Model")!.GetValue(tree)!;
+                var iter = new object?[] { null };
+                if (model.GetType().GetMethod("GetIterFirst")!.Invoke(model, iter) is not true ||
+                    !Equals(model.GetType().GetMethod("GetValue", new[] { iter[0]!.GetType(), typeof(int) })!
+                        .Invoke(model, new[] { iter[0], 0 }), name))
+                    throw new InvalidOperationException($"NodeView is missing the Zarr row '{name}'.");
+
+                Console.WriteLine($"Open Zarr registered {name}, displayed its tab and added its NodeView row.");
+                completed.TrySetResult();
+            }
+            catch (Exception error) { completed.TrySetException(error); }
+            return false;
+        });
+        return completed.Task;
     }
 
     private static Task VerifySharpenFromMenu(object tabs, Type view, object source, int expectedDepth)

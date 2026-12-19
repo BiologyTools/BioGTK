@@ -288,20 +288,6 @@ namespace BioGTK
             return im;
         }
 
-        private async Task<BioImage?> OpenSeriesAsViewAsync(
-            string file,
-            int series,
-            int seriesCount)
-        {
-            file = ZarrSource.Resolve(file);
-            BioImage im = await BioImage.OpenFile(file, series, false, false, false, 0, 0, 0, 0);
-            if (im == null)
-                return null;
-
-            ShowImageView(im, file, series, seriesCount);
-            return im;
-        }
-
         private static async Task<List<BioImage>> OpenZarrImagesAsync(string source)
         {
             using var reader = await OmeZarrReader.OpenAsync(source);
@@ -411,42 +397,6 @@ namespace BioGTK
             return pr.SizeX > cr.SizeX &&
                    pr.SizeY > cr.SizeY &&
                    pr.PixelFormat == cr.PixelFormat;
-        }
-
-        private void ShowImageView(BioImage im, string file, int series, int seriesCount, bool addToRegistry = false)
-        {
-            file = ZarrSource.Resolve(file);
-            if (seriesCount > 1)
-                im.Rename(GetSeriesDisplayName(file, series, seriesCount));
-
-            if (addToRegistry)
-                Images.AddImage(im);
-            TryLoadZarrROIs(im);
-            ImageView view = ImageView.Create(im);
-            view.RefreshZarrLabelOverlays(im, im.IsZarrSource ? im.SourceFile : file);
-            if (!viewers.Contains(view))
-                AddViewer(view);
-
-            Label dummy = new Gtk.Label(im.Filename);
-            dummy.Text = im.Filename;
-            dummy.UseMarkup = false;
-            dummy.Visible = false;
-            Label l = new Gtk.Label(im.Filename);
-            l.Text = im.Filename;
-            l.UseMarkup = false;
-            tabsView.AppendPage(dummy, l);
-            view.Present();
-            RememberRecentImage(file);
-        }
-
-        private async Task OpenPyramidRootsAsViewsAsync(string file, bool addToRegistry = false, bool openAllSeries = false)
-        {
-            file = ZarrSource.Resolve(file);
-            List<BioImage> roots = await CollectPyramidRootsInBackgroundAsync(file, openAllSeries);
-            for (int series = 0; series < roots.Count; series++)
-            {
-                ShowImageView(roots[series], file, series, roots.Count, addToRegistry);
-            }
         }
 
         internal async Task<bool> OpenPyramidRootsAsTabsAsync(string file, bool openAllSeries = false)
@@ -1386,7 +1336,7 @@ namespace BioGTK
             openInQuPath.Activated += OpenInQuPath_Activated;
             addImagesToTabMenu.ButtonPressEvent += addImagesToTabMenuClick;
             addOMEImagesToTab.ButtonPressEvent += addOMEImagesToTabClick;
-            openZarr.ButtonPressEvent += OpenZarr_ButtonPressEvent;
+            openZarr.Activated += OpenZarr_Activated;
             saveSelectedTiff.ButtonPressEvent += saveSelectedTiffClick;
             saveSelectedOME.ButtonPressEvent += saveSelectedOMEClick;
             saveNumPyBut.ButtonPressEvent += SaveNumPyBut_ButtonPressEvent;
@@ -1661,70 +1611,24 @@ namespace BioGTK
             }
         }
 
-        private async void OpenZarr_ButtonPressEvent(object o, ButtonPressEventArgs args)
-        {
-            Gtk.FileChooserDialog filechooser =
-         new Gtk.FileChooserDialog("Choose Zarr file to open.",
-             this,
-             FileChooserAction.SelectFolder,
-             "Cancel", ResponseType.Cancel,
-             "Open", ResponseType.Accept);
-            if (filechooser.Run() != (int)ResponseType.Accept)
-                return;
-            filechooser.Hide();
-            await Task.Yield();
-            string[] sts = filechooser.Filenames;
-            StartProgress("Open Zarr", "Opening");
-            try
-            {
-                await Task.Yield();
-                foreach (string f in filechooser.Filenames)
-                {
-                    await OpenPyramidRootsAsViewsAsync(f, true);
-                }
-            }
-            finally
-            {
-                StopProgress();
-            }
-        }
+        private async void OpenZarr_Activated(object o, EventArgs args) =>
+            await OpenImageFilesAsync("Choose Zarr folder to open", "Open Zarr", chooserAction: FileChooserAction.SelectFolder);
 
         private async void OpenURLMenu_ButtonPressEvent(object o, ButtonPressEventArgs args)
         {
-            OpenUrlBox box = OpenUrlBox.Create();
+            var box = OpenUrlBox.Create();
+            string url;
             try
             {
-                if (box.Run() == (int)ResponseType.Ok)
-                {
-                    string url = box.GetUrl();
-                    StartProgress("Open URL", "Opening");
-                    try
-                    {
-                        await Task.Yield();
-                        await OpenPyramidRootsAsViewsAsync(url, true);
-                    }
-                    catch (Exception ex)
-                    {
-                        var dialog = new MessageDialog(
-                            this,
-                            DialogFlags.Modal,
-                            MessageType.Error,
-                            ButtonsType.Ok,
-                            ex.Message);
-                        dialog.Title = "Open URL Failed";
-                        dialog.Run();
-                        dialog.Destroy();
-                    }
-                    finally
-                    {
-                        StopProgress();
-                    }
-                }
+                if (box.Run() != (int)ResponseType.Ok)
+                    return;
+                url = box.GetUrl();
             }
             finally
             {
                 box.Destroy();
             }
+            await OpenImageSourceAsync(url, "Open URL");
         }
 
         private void ImportPointsNapari_ButtonPressEvent(object o, ButtonPressEventArgs args)
@@ -2525,10 +2429,11 @@ namespace BioGTK
             BioLib.Recorder.Record("BioImage.ImportROIsCSV(" + StrArray(opened) + ");");
         }
 
-        private async Task<string[]> OpenImageFilesAsync(string chooserTitle, string progressTitle, bool openAllSeries = false)
+        private async Task<string[]> OpenImageFilesAsync(string chooserTitle, string progressTitle,
+            bool openAllSeries = false, FileChooserAction chooserAction = FileChooserAction.Open)
         {
             string[] files;
-            var chooser = new FileChooserDialog(chooserTitle, this, FileChooserAction.Open,
+            var chooser = new FileChooserDialog(chooserTitle, this, chooserAction,
                 "Cancel", ResponseType.Cancel, "Open", ResponseType.Accept) { SelectMultiple = true };
             try
             {
@@ -2543,38 +2448,40 @@ namespace BioGTK
 
             var opened = new List<string>(files.Length);
             foreach (string file in files)
-            {
-                Exception? failure = null;
-                StartProgress(progressTitle, "Opening");
-                try
-                {
-                    if (!await OpenPyramidRootsAsTabsAsync(file, openAllSeries))
-                        throw new IOException("The image reader returned no image.");
+                if (await OpenImageSourceAsync(file, progressTitle, openAllSeries))
                     opened.Add(file);
-                }
-                catch (Exception ex)
-                {
-                    failure = ex;
-                }
-                finally
-                {
-                    StopProgress();
-                }
-
-                if (failure != null)
-                {
-                    Console.Error.WriteLine($"Could not open '{file}': {failure}");
-                    await InvokeOnGtkThreadAsync(() =>
-                    {
-                        using var dialog = new MessageDialog(this, DialogFlags.Modal | DialogFlags.DestroyWithParent,
-                            MessageType.Error, ButtonsType.Ok, "Could not open {0}\n{1}", System.IO.Path.GetFileName(file), failure.Message);
-                        dialog.Title = "Open Image Failed";
-                        dialog.Run();
-                        dialog.Destroy();
-                    });
-                }
-            }
             return opened.ToArray();
+        }
+
+        private async Task<bool> OpenImageSourceAsync(string source, string progressTitle, bool openAllSeries = false)
+        {
+            Exception failure;
+            int runId = StartProgress(progressTitle, "Opening");
+            try
+            {
+                if (!await OpenPyramidRootsAsTabsAsync(source, openAllSeries))
+                    throw new IOException("The image reader returned no image.");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+            finally
+            {
+                StopProgress(runId);
+            }
+
+            Console.Error.WriteLine($"Could not open '{source}': {failure}");
+            await InvokeOnGtkThreadAsync(() =>
+            {
+                var dialog = new MessageDialog(this, DialogFlags.Modal | DialogFlags.DestroyWithParent,
+                    MessageType.Error, ButtonsType.Ok, "Could not open {0}\n{1}", System.IO.Path.GetFileName(source), failure.Message);
+                dialog.Title = "Open Image Failed";
+                try { dialog.Run(); }
+                finally { dialog.Destroy(); }
+            });
+            return false;
         }
 
         private void OpenInQuPath_Activated(object sender, EventArgs args)
@@ -3427,7 +3334,7 @@ namespace BioGTK
         /// @param tabName The filename of the image to add to tabcontrol
         public async void Open(string file)
         {
-            await OpenPyramidRootsAsViewsAsync(file, true);
+            await OpenImageSourceAsync(file, "Open Image");
         }
         #endregion
 
