@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <OutputType>Library</OutputType>
@@ -20,17 +20,15 @@
     <Version>6.9.1</Version>
     <Platforms>AnyCPU</Platforms>
     <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
-	  
     <PlatformTarget>AnyCPU</PlatformTarget>
     <PackageReleaseNotes>
-		Undo &amp; Redo, Autosave, and Session Restoration
-		- Unsaved-change indicators that stay correct through Undo/Redo.
-		- Save / Discard / Cancel when closing edited images.
-		- Annotation autosave after changes, stored separately from source images.
-		- Recovery on startup after a crash.
-		- Session restoration for open images, Z/C/T position, zoom, and channel settings.
-		- Save / Discard / Cancel on image, tab, and application close.
-		- 30-second autosave and startup crash recovery.
+		- Run Fiji commands through the bundled IKVM11 runtime and fix the macOS freeze when ImageJ initializes its dialogs.
+		- Add a persistent setting for unsaved changes prompts when closing individual image windows. Keep the prompts for closing the workspace or quitting.
+		- Add regression checks for Sharpen, result naming, and close confirmation.
+		- Open Zarr images through the File menu and register them in the Images table so they appear in NodeView and TabsView.
+		- Preserve 48-bit RGB color and 16-bit channel values when running ImageJ commands, including across Zarr pyramid levels. This fix is included in the Windows x64, Linux x64 and ARM64, Intel macOS, and Apple Silicon macOS downloads.
+		- Correct TIFF byte order and restore SVS pyramid previews through OpenSlide on macOS.
+		- Include the complete IKVM11 runtime in Windows and Linux packages and bundle GLFW for Linux ARM64.
 	</PackageReleaseNotes>
     <Authors>Erik Repo</Authors>
   </PropertyGroup>
@@ -471,6 +469,7 @@
   </ItemGroup>
 
   <ItemGroup>
+	  <PackageReference Include="AForgeBio" Version="2.5.2" />
 	  <PackageReference Include="Automation.NET" Version="0.1.2" />
 	  <PackageReference Include="BioFormats.NET6" Version="9.0.0">
 		  <Aliases>BioFormats</Aliases>

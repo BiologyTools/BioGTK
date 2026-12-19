@@ -49,7 +49,7 @@ namespace BioGTK
             // About window independent of IKVM initialization so an optional version label can
             // never prevent the application from starting.
             string bioFormatsVersion = typeof(BioFormats::loci.formats.FormatTools)
-                .Assembly.GetName().Version?.ToString() ?? "unknown";
+                .Assembly.GetName().Version?.ToString(3) ?? "unknown";
             string bioGtkVersion = System.Reflection.Assembly.GetExecutingAssembly()
                 .GetName().Version?.ToString() ?? "unknown";
             label.Text = $"Bio-Formats version: {bioFormatsVersion}, BioGTK {bioGtkVersion} by Erik Repo, Github.com/BiologyTools/BioGTK.";
